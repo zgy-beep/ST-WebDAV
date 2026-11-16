@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { pipeline } from 'node:stream/promises';
 import archiver from 'archiver';
 import { CryptoHelper } from './CryptoHelper.js';
 import { BACKUP_CATEGORIES } from './BackupCategories.js';
@@ -18,6 +19,33 @@ import { getPluginVersion } from './Version.js';
  * 且跨用户还原时会把 A 的凭据导入 B 的本地配置目录。
  */
 export { LOCAL_CONFIG_FILE };
+
+/** 备份范围白名单：请求级 scope 必须显式校验，避免非法值落入 else 全量分支或污染远端文件名 */
+const VALID_SCOPES = new Set(['core', 'full', 'custom']);
+
+/**
+ * 解析备份文件的真实时间戳
+ * ------------------------------------------------------------------
+ * 部分 WebDAV 实现（Alist / 坚果云 / 反代）不返回 getlastmodified，
+ * 若用「解析时刻」兜底，历史轮转的排序会退化成 PROPFIND 返回顺序，
+ * 可能删掉刚上传的最新备份。文件名内嵌的本地时间戳是可靠来源。
+ * @param {{ name: string, lastModified?: string }} item
+ * @returns {number} 毫秒时间戳；无法判定则返回 0（调用方须排除，不得参与删除）
+ */
+function resolveBackupTimestamp(item) {
+  const match = String(item?.name || '').match(/_(\d{8})_(\d{6})(?:__|\.)/);
+  if (match) {
+    const date = match[1];
+    const time = match[2];
+    const parsed = new Date(
+      Number(date.slice(0, 4)), Number(date.slice(4, 6)) - 1, Number(date.slice(6, 8)),
+      Number(time.slice(0, 2)), Number(time.slice(2, 4)), Number(time.slice(4, 6)),
+    ).getTime();
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const fromHeader = new Date(item?.lastModified || '').getTime();
+  return Number.isFinite(fromHeader) && fromHeader > 0 ? fromHeader : 0;
+}
 
 export class BackupService {
   /**
@@ -103,6 +131,10 @@ export class BackupService {
     // 状态对象需在 try 之外声明：catch/finally 块也会访问它
     let userStatus = null;
     let tempFilePath = null;
+    // 流句柄提升到 try 外：异常路径的 finally 必须先 destroy，否则 Windows 下
+    // 未关闭的 fd 会让 unlink 抛 EBUSY，临时文件永久残留在 spool 目录
+    let fileWriteStream = null;
+    let fileReadStream = null;
 
     try {
       const webdavUrl = cfg.get('webdavUrl');
@@ -130,8 +162,16 @@ export class BackupService {
       // 只传 categories 而未传 scope 时按「自定义分类」处理：
       // 若回落到配置的 scope（如 core），会把 core 全集打进包、却把 categories 记进
       // manifest 与远端 meta，造成元数据与实际内容不一致（实机验收发现）。
-      const scope = options.scope
-        || (categories.length > 0 ? 'custom' : (cfg.get('backupScope') || 'core'));
+      // scope 同时会进入远端文件名：非法值不仅会误走 else 全量分支，
+      // 携带 `..` 时还会让 PUT 路径逃出目标目录（写侧没有 PathGuard 净化）。
+      const requestedScope = options.scope;
+      if (requestedScope !== undefined && requestedScope !== null
+        && !VALID_SCOPES.has(requestedScope)) {
+        throw new Error(`无效的备份范围: ${requestedScope}，仅支持 core / full / custom`);
+      }
+      const configuredScope = cfg.get('backupScope');
+      const fallbackScope = VALID_SCOPES.has(configuredScope) ? configuredScope : 'core';
+      const scope = requestedScope || (categories.length > 0 ? 'custom' : fallbackScope);
 
       if (encrypt && !password) {
         throw new Error('已勾选端到端加密，但未提供加密密码');
@@ -200,7 +240,7 @@ export class BackupService {
         fs.mkdirSync(tempDir, { recursive: true });
       }
       tempFilePath = path.join(tempDir, `backup_${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`);
-      const fileWriteStream = fs.createWriteStream(tempFilePath);
+      fileWriteStream = fs.createWriteStream(tempFilePath);
 
       const archive = archiver('zip', {
         zlib: { level: 6 }, // 平衡压缩比与 CPU 占用
@@ -300,20 +340,18 @@ export class BackupService {
       }
 
       // 组装管道：archive -> (encryptStream) -> fileWriteStream
+      // ⚠️ 必须用 pipeline：裸 pipe 不转发 error。加密流内部通过 callback(err)
+      //    报错时会变成 uncaughtException 崩掉宿主进程；且 writeStream 永不
+      //    finish 会让本 Promise 永不 settle、任务锁永久残留。
+      //    pipeline 同时负责在任一环节出错时 destroy 全部流。
+      const streams = [archive];
       if (encrypt) {
-        const encryptStream = CryptoHelper.createEncryptStream(password);
-        archive.pipe(encryptStream).pipe(fileWriteStream);
-      } else {
-        archive.pipe(fileWriteStream);
+        streams.push(CryptoHelper.createEncryptStream(password));
       }
+      streams.push(fileWriteStream);
 
+      const writePromise = pipeline(...streams);
       const finalizePromise = archive.finalize();
-      const writePromise = new Promise((resolve, reject) => {
-        fileWriteStream.on('finish', resolve);
-        fileWriteStream.on('error', reject);
-        archive.on('error', reject);
-      });
-
       await Promise.all([finalizePromise, writePromise]);
 
       const stat = await fs.promises.stat(tempFilePath);
@@ -329,30 +367,44 @@ export class BackupService {
         const payloadBuffer = await fs.promises.readFile(tempFilePath);
         await client.put(remotePath, payloadBuffer, fileSize);
       } else {
-        const fileReadStream = fs.createReadStream(tempFilePath);
+        fileReadStream = fs.createReadStream(tempFilePath);
         await client.put(remotePath, fileReadStream, fileSize);
       }
 
+      // 备份包此刻已上传成功；索引与轮转属于附加步骤，失败不能掩盖主流程成功，
+      // 但必须显式上报，否则会出现「显示 100% 成功、远端列表却查不到」的假成功。
+      const warnings = [];
+
       // 5. 同步远端元数据清单索引
-      await this.saveRemoteMeta(remoteDir, fileName, {
-        note: cleanNote,
-        scope,
-        categories,
-        createdAt: now.toISOString(),
-        size: fileSize,
-        encrypted: encrypt,
-        user: {
-          handle: userInfo.handle,
-          displayName: userInfo.displayName,
-          isMultiUser: userInfo.isMultiUser,
-        },
-      }, client);
+      try {
+        await this.saveRemoteMeta(remoteDir, fileName, {
+          note: cleanNote,
+          scope,
+          categories,
+          createdAt: now.toISOString(),
+          size: fileSize,
+          encrypted: encrypt,
+          user: {
+            handle: userInfo.handle,
+            displayName: userInfo.displayName,
+            isMultiUser: userInfo.isMultiUser,
+          },
+        }, client);
+      } catch (err) {
+        warnings.push(`远端元数据索引写入失败: ${err.message}`);
+      }
 
       userStatus.progress = 90;
       userStatus.detail = '备份上传完成，正在执行历史备份轮转...';
 
-      // 6. 历史轮转与清理
-      await this.rotateBackups(remoteDir, client, cfg, { handle, isolate });
+      // 6. 历史轮转与清理（排除本次刚上传的文件，避免服务端列表排序异常时被自删）
+      try {
+        await this.rotateBackups(remoteDir, client, cfg, {
+          handle, isolate, excludeFileName: fileName,
+        });
+      } catch (err) {
+        warnings.push(`历史轮转失败: ${err.message}`);
+      }
 
       const result = {
         success: true,
@@ -363,11 +415,14 @@ export class BackupService {
         note: cleanNote,
         encrypted: encrypt,
         createdAt: now.toISOString(),
+        warnings,
       };
 
       userStatus.phase = 'success';
       userStatus.progress = 100;
-      userStatus.detail = `备份成功: ${fileName}`;
+      userStatus.detail = warnings.length
+        ? `备份成功（有告警）: ${fileName}；${warnings[0]}`
+        : `备份成功: ${fileName}`;
       userStatus.lastSuccess = result;
 
       // 更新配置中的最近备份时间
@@ -397,7 +452,11 @@ export class BackupService {
       if (userStatus) userStatus.running = false;
       releaseLock();
 
-      // 清理临时落盘文件
+      // pipeline 已在成功/失败两条路径上接管 archive / encryptStream /
+      // fileWriteStream 的销毁；这里只需处理未纳入 pipeline 的上传读流，
+      // 否则 Windows 下残留的 fd 会让 unlink 抛 EBUSY 并留下临时文件。
+      fileReadStream?.destroy();
+
       if (tempFilePath) {
         try {
           if (fs.existsSync(tempFilePath)) {
@@ -423,44 +482,52 @@ export class BackupService {
    * @param {boolean} [options.isolate] 是否处于用户隔离模式
    */
   async rotateBackups(remoteDir, client = null, cfg = null, options = {}) {
-    try {
-      const activeCfg = cfg || this.configManager;
-      const activeClient = client || this.webDavClient;
-      const retentionCount = Number(activeCfg.get('retentionCount')) || 10;
-      if (retentionCount <= 0) return; // 0 表示不限制
+    const activeCfg = cfg || this.configManager;
+    const activeClient = client || this.webDavClient;
+    const retentionCount = Number(activeCfg.get('retentionCount')) || 10;
+    if (retentionCount <= 0) return; // 0 表示不限制
 
-      const handle = options.handle || 'default-user';
-      const isolate = options.isolate !== false;
+    const handle = options.handle || 'default-user';
+    const isolate = options.isolate !== false;
+    const excludeFileName = options.excludeFileName || '';
 
-      const list = await activeClient.listFiles(remoteDir);
-      const backupFiles = list.filter(item =>
-        !item.isDirectory &&
-        item.name.startsWith('ST_Backup_') &&
-        // 共享模式下只处理归属于本用户的备份（隔离模式下目录本身已专属）
-        (isolate || item.name.startsWith(`ST_Backup_${handle}_`))
-      );
+    const list = await activeClient.listFiles(remoteDir);
+    const backupFiles = list.filter(item =>
+      !item.isDirectory &&
+      item.name.startsWith('ST_Backup_') &&
+      // 共享模式下只处理归属于本用户的备份（隔离模式下目录本身已专属）
+      (isolate || item.name.startsWith(`ST_Backup_${handle}_`))
+    );
 
-      if (backupFiles.length <= retentionCount) return;
+    if (backupFiles.length <= retentionCount) return;
 
-      // 按修改时间升序排列（最旧的在前面）
-      backupFiles.sort((a, b) => new Date(a.lastModified).getTime() - new Date(b.lastModified).getTime());
+    // 排序必须基于**真实**时间：缺失 getlastmodified 的服务端若用「解析时刻」
+    // 兜底，顺序会退化成 PROPFIND 返回顺序，进而删掉刚上传的最新备份。
+    // 时间戳无法判定的条目一律排除出删除候选（宁可多留，不可误删）。
+    const candidates = backupFiles
+      .filter(item => item.name !== excludeFileName)
+      .map(item => ({ item, timestamp: resolveBackupTimestamp(item) }))
+      .filter(entry => entry.timestamp > 0)
+      .sort((a, b) => a.timestamp - b.timestamp);
 
-      const deleteCount = backupFiles.length - retentionCount;
-      const toDelete = backupFiles.slice(0, deleteCount);
+    const deleteCount = Math.min(backupFiles.length - retentionCount, candidates.length);
+    const toDelete = candidates.slice(0, deleteCount).map(entry => entry.item);
 
-      for (const item of toDelete) {
-        try {
-          const deletePath = `${remoteDir}/${item.name}`;
-          await activeClient.delete(deletePath);
-          console.info(`[ST-WebDAV] 历史轮转：已自动清理过期备份 ${item.name}`);
-        } catch (delErr) {
-          console.warn(`[ST-WebDAV] 清理旧备份失败: ${item.name}`, delErr.message);
-        }
+    const deletedNames = [];
+    for (const item of toDelete) {
+      try {
+        await activeClient.delete(`${remoteDir}/${item.name}`);
+        deletedNames.push(item.name);
+        console.info(`[ST-WebDAV] 历史轮转：已自动清理过期备份 ${item.name}`);
+      } catch (delErr) {
+        console.warn(`[ST-WebDAV] 清理旧备份失败: ${item.name}`, delErr.message);
       }
+    }
 
-      await this.removeRemoteMeta(remoteDir, toDelete.map(item => item.name), activeClient);
-    } catch (err) {
-      console.warn('[ST-WebDAV] 历史轮转检查失败:', err.message);
+    // 只移除确实删掉的文件：DELETE 失败时保留索引，避免远端留孤儿包、
+    // 前端列表却再也看不到它（也让下次轮转有机会重试清理）。
+    if (deletedNames.length) {
+      await this.removeRemoteMeta(remoteDir, deletedNames, activeClient);
     }
   }
 
@@ -501,12 +568,15 @@ export class BackupService {
     const previous = this.metaLocks.get(key) || Promise.resolve();
     // 串行化：无论前一个任务成功与否，本任务都在其后执行
     const current = previous.then(task, task);
-    this.metaLocks.set(key, current.catch(() => {}));
+    // 队尾存 catch 后的 Promise 以免 rejection 变成 unhandled；清理时比较的
+    // 必须是同一个对象，否则 `=== current` 恒为 false，Map 永不回收。
+    const tail = current.catch(() => {});
+    this.metaLocks.set(key, tail);
     try {
       return await current;
     } finally {
       // 队尾即当前任务时清理，避免 Map 无限增长
-      if (this.metaLocks.get(key) === current) {
+      if (this.metaLocks.get(key) === tail) {
         this.metaLocks.delete(key);
       }
     }
@@ -521,17 +591,13 @@ export class BackupService {
    */
   async saveRemoteMeta(remoteDir, fileName, metaEntry, client = null) {
     return this.withMetaLock(remoteDir, async () => {
-      try {
-        const activeClient = client || this.webDavClient;
-        const metaPath = `${remoteDir}/${REMOTE_META_FILE}`;
-        const existing = await this.getRemoteMeta(remoteDir, activeClient);
-        existing[fileName] = metaEntry;
-        const content = Buffer.from(JSON.stringify(existing, null, 2), 'utf-8');
-        await activeClient.put(metaPath, content, content.length);
-        this.metaCache.set(remoteDir, { timestamp: Date.now(), data: existing });
-      } catch (err) {
-        console.warn('[ST-WebDAV] 保存远端元数据索引异常 (不影响备份包):', err.message);
-      }
+      const activeClient = client || this.webDavClient;
+      const metaPath = `${remoteDir}/${REMOTE_META_FILE}`;
+      const existing = await this.getRemoteMeta(remoteDir, activeClient);
+      existing[fileName] = metaEntry;
+      const content = Buffer.from(JSON.stringify(existing, null, 2), 'utf-8');
+      await activeClient.put(metaPath, content, content.length);
+      this.metaCache.set(remoteDir, { timestamp: Date.now(), data: existing });
     });
   }
 
@@ -544,24 +610,20 @@ export class BackupService {
   async removeRemoteMeta(remoteDir, fileNames, client = null) {
     if (!fileNames?.length) return;
     return this.withMetaLock(remoteDir, async () => {
-      try {
-        const activeClient = client || this.webDavClient;
-        const metaPath = `${remoteDir}/${REMOTE_META_FILE}`;
-        const existing = await this.getRemoteMeta(remoteDir, activeClient);
-        let changed = false;
-        for (const name of fileNames) {
-          if (existing[name]) {
-            delete existing[name];
-            changed = true;
-          }
+      const activeClient = client || this.webDavClient;
+      const metaPath = `${remoteDir}/${REMOTE_META_FILE}`;
+      const existing = await this.getRemoteMeta(remoteDir, activeClient);
+      let changed = false;
+      for (const name of fileNames) {
+        if (existing[name]) {
+          delete existing[name];
+          changed = true;
         }
-        if (changed) {
-          const content = Buffer.from(JSON.stringify(existing, null, 2), 'utf-8');
-          await activeClient.put(metaPath, content, content.length);
-          this.metaCache.set(remoteDir, { timestamp: Date.now(), data: existing });
-        }
-      } catch (err) {
-        console.warn('[ST-WebDAV] 同步清理远端元数据索引异常:', err.message);
+      }
+      if (changed) {
+        const content = Buffer.from(JSON.stringify(existing, null, 2), 'utf-8');
+        await activeClient.put(metaPath, content, content.length);
+        this.metaCache.set(remoteDir, { timestamp: Date.now(), data: existing });
       }
     });
   }

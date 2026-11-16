@@ -1,5 +1,51 @@
-import { Readable } from 'node:stream';
 import { validateHttpUrl } from './UrlGuard.js';
+
+/** 挂在 Response 上的「释放响应超时定时器」句柄（仅内部使用，不参与序列化） */
+const RESPONSE_TIMEOUT_RELEASE = Symbol('stWebdavResponseTimeoutRelease');
+
+/**
+ * 释放响应超时定时器
+ * ------------------------------------------------------------------
+ * fetch 的 AbortSignal 在响应头返回后仍会约束 body 读取（实测：200 头之后
+ * 停止发送 body 时 arrayBuffer() 会抛 TimeoutError），因此定时器必须活到
+ * body 被消费完，而不是拿到响应头就 clearTimeout。
+ * 调用方读完（或确定不读）body 后调用本函数释放。
+ */
+function releaseResponseTimeout(resp) {
+  const release = resp?.[RESPONSE_TIMEOUT_RELEASE];
+  if (typeof release === 'function') {
+    release();
+    delete resp[RESPONSE_TIMEOUT_RELEASE];
+  }
+}
+
+/** 丢弃不需要读取的响应体，同时释放定时器与底层连接 */
+function discardResponse(resp) {
+  releaseResponseTimeout(resp);
+  try {
+    resp?.body?.cancel()?.catch?.(() => {});
+  } catch {}
+}
+
+/**
+ * 消费响应体：统一超时错误语义，并确保释放定时器
+ * @param {Response} resp
+ * @param {string} label 用于错误信息定位
+ * @param {'buffer'|'text'} [mode]
+ */
+async function consumeResponse(resp, label, mode = 'text') {
+  try {
+    if (mode === 'buffer') return Buffer.from(await resp.arrayBuffer());
+    return await resp.text();
+  } catch (err) {
+    if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+      throw new Error(`WebDAV ${label}响应体读取超时或连接中断`);
+    }
+    throw err;
+  } finally {
+    releaseResponseTimeout(resp);
+  }
+}
 
 /**
  * 健壮的 WebDAV 客户端 (兼容 Nextcloud, Alist, 群晖 NAS, 坚果云, InfiniCLOUD)
@@ -114,7 +160,11 @@ export class WebDavClient {
 
     while (true) {
       const controller = new AbortController();
+      // 定时器必须覆盖到 body 消费完毕：服务端返回 200 头后停止发送 body 时，
+      // 只在响应头处 clearTimeout 会让 getBuffer()/listFiles() 永久挂起，
+      // 进而让 JobLock 锁死该账号。释放点见 releaseResponseTimeout。
       const timer = setTimeout(() => controller.abort(), timeout);
+      if (typeof timer.unref === 'function') timer.unref();
 
       // 跨源跳转后不再附带认证头
       const requestHeaders = { ...options.headers };
@@ -130,7 +180,9 @@ export class WebDavClient {
           headers: requestHeaders,
           signal: controller.signal,
         });
-        clearTimeout(timer);
+        Object.defineProperty(resp, RESPONSE_TIMEOUT_RELEASE, {
+          value: () => clearTimeout(timer), configurable: true,
+        });
       } catch (err) {
         clearTimeout(timer);
         if (err.name === 'AbortError' || err.message?.includes('aborted')) {
@@ -150,6 +202,8 @@ export class WebDavClient {
 
       // 手动处理重定向：仅在允许的次数内，且每一跳重新做 SSRF 校验
       if (resp.status >= 300 && resp.status < 400 && resp.headers.get('location')) {
+        // 重定向响应体无需读取，释放定时器与连接后再进入下一跳
+        discardResponse(resp);
         if (redirects >= WebDavClient.MAX_REDIRECTS) {
           throw new Error(`WebDAV 重定向次数过多 (超过 ${WebDavClient.MAX_REDIRECTS} 次)，已中止请求`);
         }
@@ -200,6 +254,8 @@ export class WebDavClient {
       }, 5000);
 
       const serverHeader = resp.headers.get('server') || resp.headers.get('dav') || '';
+      // 连通性测试只关心状态码与响应头，不读 body
+      discardResponse(resp);
 
       if (resp.status === 207 || resp.status === 200 || resp.status === 204) {
         return {
@@ -229,6 +285,7 @@ export class WebDavClient {
       // 部分非标 WebDAV 服务端（或特定反代）对根路径 PROPFIND 返回 405/501，降级尝试 OPTIONS
       if (resp.status === 405 || resp.status === 501) {
         const optResp = await this.fetchWithTimeout(this.url, { method: 'OPTIONS' }, 5000);
+        discardResponse(optResp);
         if (optResp.ok) {
           return {
             ok: true,
@@ -278,6 +335,7 @@ export class WebDavClient {
           method: 'PROPFIND',
           headers: { Depth: '0' },
         });
+        discardResponse(checkResp);
 
         // 已经存在，无需创建
         if (checkResp.status === 207 || checkResp.status === 200) {
@@ -293,6 +351,7 @@ export class WebDavClient {
           const mkResp = await this.fetchWithTimeout(targetUrl, {
             method: 'MKCOL',
           });
+          discardResponse(mkResp);
           if (mkResp.status !== 201 && mkResp.status !== 200 && mkResp.status !== 405) {
             console.warn(`[ST-WebDAV] MKCOL ${currentPath} returned ${mkResp.status}`);
           }
@@ -308,7 +367,7 @@ export class WebDavClient {
    * 流式或整块上传文件至 WebDAV (PUT)
    * 支持 Buffer 与 Stream，自动设定 Content-Length 防止部分 WebDAV 拒绝 chunked
    * @param {string} relPath 相对路径
-   * @param {ReadableStream|Readable|Buffer} body 流或 Buffer
+   * @param {ReadableStream|Buffer} body 流或 Buffer
    * @param {number} [contentLength] 内容长度字节（如果已知）
    */
   async put(relPath, body, contentLength = null) {
@@ -337,12 +396,13 @@ export class WebDavClient {
     const resp = await this.fetchWithTimeout(targetUrl, fetchOptions, uploadTimeout);
 
     if (resp.ok || resp.status === 201 || resp.status === 204) {
+      discardResponse(resp);
       return { success: true, url: targetUrl, status: resp.status };
     }
 
     let detail = '';
     try {
-      const text = await resp.text();
+      const text = await consumeResponse(resp, '上传');
       detail = text.slice(0, 100).replace(/[\r\n\t]+/g, ' ');
     } catch {}
     throw new Error(`WebDAV PUT 上传失败 (HTTP ${resp.status}): ${detail || resp.statusText}`);
@@ -360,6 +420,7 @@ export class WebDavClient {
     }, Math.max(this.timeoutMs * 4, 60000));
 
     if (!resp.ok) {
+      discardResponse(resp);
       throw new Error(`WebDAV 下载失败: HTTP ${resp.status} ${resp.statusText}`);
     }
 
@@ -373,8 +434,7 @@ export class WebDavClient {
    */
   async getBuffer(relPath) {
     const resp = await this.getStream(relPath);
-    const arrayBuffer = await resp.arrayBuffer();
-    return Buffer.from(arrayBuffer);
+    return consumeResponse(resp, '下载', 'buffer');
   }
 
   /**
@@ -386,6 +446,7 @@ export class WebDavClient {
     const resp = await this.fetchWithTimeout(targetUrl, {
       method: 'DELETE',
     });
+    discardResponse(resp);
 
     if (resp.ok || resp.status === 204 || resp.status === 404) {
       return { success: true, status: resp.status };
@@ -418,6 +479,7 @@ export class WebDavClient {
           Overwrite: 'T',
         },
       }, Math.max(this.timeoutMs * 4, 60000));
+      discardResponse(resp);
 
       if (resp.status === 201 || resp.status === 204 || resp.ok) {
         return { success: true, via: 'copy', status: resp.status };
@@ -431,10 +493,11 @@ export class WebDavClient {
         throw new Error(`WebDAV COPY 失败: HTTP ${resp.status} ${resp.statusText}`);
       }
     } catch (err) {
-      // 只把「COPY 请求本身异常」视为需要降级（如服务端未实现该方法导致连接中断）；
-      // COPY 失败的错误直接上抛，不做降级。
-      if (err.message?.includes('COPY 失败')) throw err;
-      console.info(`[ST-WebDAV] WebDAV COPY 异常，降级为下载上传模式: ${err.message}`);
+      // 仅「服务端未实现 COPY 导致的连接层中断」值得降级。超时、认证失败、
+      // DNS 故障再发起一次 GET+PUT 只会放大流量与故障（源文件多半也读不到）。
+      const connectivityPattern = /ECONNRESET|EPIPE|socket hang up|fetch failed/i;
+      if (!connectivityPattern.test(err.message || '')) throw err;
+      console.info(`[ST-WebDAV] WebDAV COPY 连接中断，降级为下载上传模式: ${err.message}`);
     }
 
     // 降级调用必须放在 try 之外：否则降级自身的失败会被上面的 catch 再次捕获，
@@ -449,8 +512,25 @@ export class WebDavClient {
    * @returns {Promise<{ success: boolean, via: 'fallback' }>}
    */
   async copyViaDownloadUpload(srcRemotePath, destRemotePath) {
-    const buffer = await this.getBuffer(srcRemotePath);
-    await this.put(destRemotePath, buffer, buffer.length);
+    // 有 Content-Length 时直接把 GET 的响应体交给 PUT，避免整个备份包
+    // 全量进内存（峰值 2× 文件体积）。GET 响应头已取到，后续 body 传输
+    // 由 PUT 自己的超时覆盖（fetch 要等请求体发完才返回响应头）。
+    const resp = await this.getStream(srcRemotePath);
+    const length = Number(resp.headers.get('content-length'));
+    if (Number.isFinite(length) && length > 0) {
+      releaseResponseTimeout(resp);
+      try {
+        await this.put(destRemotePath, resp.body, length);
+      } catch (err) {
+        // PUT 中途失败时 GET 的响应体可能仍在传输，主动取消以免占用连接
+        try { await resp.body?.cancel(); } catch {}
+        throw err;
+      }
+    } else {
+      // 分块传输等无长度场景无法给出 Content-Length，退回全量 Buffer
+      const buffer = await consumeResponse(resp, '降级下载', 'buffer');
+      await this.put(destRemotePath, buffer, buffer.length);
+    }
     return { success: true, via: 'fallback' };
   }
 
@@ -470,14 +550,16 @@ export class WebDavClient {
     });
 
     if (resp.status === 404) {
+      discardResponse(resp);
       return []; // 目录不存在则返回空
     }
 
     if (!resp.ok && resp.status !== 207) {
+      discardResponse(resp);
       throw new Error(`WebDAV 获取文件列表失败: HTTP ${resp.status} ${resp.statusText}`);
     }
 
-    const xml = await resp.text();
+    const xml = await consumeResponse(resp, '文件列表');
     return this.parsePropfindXml(xml, targetUrl);
   }
 
@@ -522,19 +604,33 @@ export class WebDavClient {
       const sizeMatch = block.match(/<(?:\w+:)?getcontentlength[^>]*>(\d+)<\/(?:\w+:)?getcontentlength>/i);
       const size = sizeMatch ? parseInt(sizeMatch[1], 10) : 0;
 
-      // 修改时间 (安全解析防 RangeError: Invalid time value)
-      const modMatch = block.match(/<(?:\w+:)?getlastmodified[^>]*>([^<]+)<\/(?:\w+:)?getlastmodified>/i);
-      let lastModified = new Date().toISOString();
-      if (modMatch && modMatch[1]) {
-        const d = new Date(modMatch[1].trim());
-        if (!isNaN(d.getTime())) {
-          lastModified = d.toISOString();
-        }
-      }
-
       // 文件名
       const segments = decodedHref.replace(/\/+$/, '').split('/');
       const name = segments[segments.length - 1] || 'unnamed';
+
+      // 修改时间 (安全解析防 RangeError: Invalid time value)
+      // ⚠️ 绝不能用「解析时刻」兜底：部分 WebDAV 实现不返回 getlastmodified，
+      //    那样每次 list 得到的时间都不同，历史轮转排序会失真并可能删掉最新备份。
+      //    优先回落到文件名内嵌时间戳；两者都缺时留空（前端显示「未知时间」，
+      //    轮转侧会排除该条目，不参与删除）。
+      const modMatch = block.match(/<(?:\w+:)?getlastmodified[^>]*>([^<]+)<\/(?:\w+:)?getlastmodified>/i);
+      let lastModified = '';
+      if (modMatch && modMatch[1]) {
+        const d = new Date(modMatch[1].trim());
+        if (!isNaN(d.getTime())) lastModified = d.toISOString();
+      }
+      if (!lastModified) {
+        const timeMatch = name.match(/_(\d{8})_(\d{6})(?:__|\.)/);
+        if (timeMatch) {
+          const date = timeMatch[1];
+          const time = timeMatch[2];
+          const parsed = new Date(
+            Number(date.slice(0, 4)), Number(date.slice(4, 6)) - 1, Number(date.slice(6, 8)),
+            Number(time.slice(0, 2)), Number(time.slice(2, 4)), Number(time.slice(4, 6)),
+          );
+          if (!isNaN(parsed.getTime())) lastModified = parsed.toISOString();
+        }
+      }
 
       items.push({
         name,

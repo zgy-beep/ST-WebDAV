@@ -200,6 +200,9 @@ export class RestoreService {
     //    锁会永久残留，该账号的备份与还原将被永久锁死。
     const releaseLock = JobLock.acquire(handle, 'restore');
 
+    // 回滚快照路径需在 try 外声明：写盘阶段失败时 catch 也要把它回传给调用方
+    let rollbackPath = null;
+
     try {
       const webdavUrl = cfg.get('webdavUrl');
       if (!webdavUrl) {
@@ -264,7 +267,6 @@ export class RestoreService {
       }
 
       // 3. 在解包写入前，先制作本地安全回滚快照
-      let rollbackPath = null;
       if (options.createRollback !== false) {
         try {
           rollbackPath = await this.createRollbackSnapshot(userDir);
@@ -483,6 +485,12 @@ export class RestoreService {
       };
     } catch (err) {
       console.error('[ST-WebDAV] 恢复备份失败:', err);
+      // 两阶段还原只保证「校验拦截」不写盘；写盘阶段失败时已覆写的文件
+      // 不会自动回滚，必须把快照路径交给调用方，否则用户没有恢复入口。
+      if (rollbackPath) {
+        err.rollbackPath = rollbackPath;
+        err.message = `${err.message}（可使用回滚快照恢复: ${rollbackPath}）`;
+      }
       throw err;
     } finally {
       this.activeRestores.delete(handle);

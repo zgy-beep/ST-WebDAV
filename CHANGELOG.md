@@ -7,6 +7,28 @@
 
 ## [未发布]
 
+### 修复
+- **加密打包管道错误可崩宿主进程**：`BackupService` 的 `archive.pipe(encryptStream)` 改为
+  `pipeline(...streams)`，加密流内部错误由 Promise reject 接管，不再变成 uncaughtException
+  或让任务锁永久残留
+- **历史轮转可能删掉最新备份**：`WebDavClient.parsePropfindXml` 缺失 `getlastmodified` 时
+  改用文件名内嵌时间戳兜底，不再用「解析时刻」；轮转排序基于真实时间，并排除本次上传
+  文件与时间戳未知的条目
+- **DELETE 失败仍移除元数据索引**：备份轮转与共享区撤回只在删除成功后回写索引，
+  避免远端留孤儿包却从列表消失
+- **响应体半开连接导致还原挂起、账号锁死**：超时定时器延长到 body 消费完毕，
+  统一由 `consumeResponse` / `discardResponse` 释放
+- **请求级 `scope` 未校验**：限定 `core/full/custom`，非法值返回 400，
+  避免误走全量分支与远端路径穿越写
+- **多用户定时备份误打包全站数据**：无 `default-user` 目录时不再把 `dataRoot`
+  当作默认用户目录
+- **假成功**：元数据 / 轮转失败以 `warnings` 显式上报并在前端提示，
+  不再显示无告警的 100% 成功
+- **其他**：元数据锁 Map 清理条件恒 false（两处）、`/delete` 把 403 吞成 500、
+  限流 key 与用户隔离维度不一致、卸载等待 10s 不足且模块级缓存未清、
+  定时备份失败无退避与巡检重叠、还原写盘失败不回传回滚快照路径、
+  COPY 降级全内存且异常降级过宽、前端错误信息被吞与 403 权限误判
+
 ### 变更
 - **UI Kit 升级至 v3.1.0**：内置 `src/client/vendor/ui-kit/` 三资产整组覆盖为上游 tag
   `v3.1.0` 原始 blob（SHA256 逐字节一致，仍不内置 `tokens.json`，见 ADR-003）。从 v2.8.0
@@ -14,6 +36,11 @@
   （不读 `panel.style.width`、不自存 `nvui_state`、无面板宽高覆盖、不遍历 `tokens.json`）。
   同步 `NVUI_MIN_VERSION` = 3.1.0；自检 `expect` 改为传实际加载版本，避免宿主复用更新版本时
   误报 `version-mismatch`；浏览器冒烟测试与文档版本引用改为从副本动态读取 / 同步到 3.1.0
+
+### 内部
+- 新增 `tests/robustness.test.js` 覆盖异常路径 / 时间兜底 / 元数据一致性 /
+  调度边界（测试规模 72 → 82）
+- 修正 `tests/st_webdav.test.js` 中把「解析时刻兜底」误当作安全行为的断言
 
 ## [1.4.0] - 2026-10-27
 
@@ -152,6 +179,11 @@
 - 向上游 ui-kit 提交 issue 的规范与 Issue 模板
 - 提交信息校验脚本 `scripts/validate-commit-msg.mjs`
 
-[未发布]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.1.0...HEAD
+[未发布]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.2.2...v1.3.0
+[1.2.2]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.2.1...v1.2.2
+[1.2.1]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/zgy-beep/ST-WebDAV/releases/tag/v1.0.0

@@ -34,10 +34,22 @@ const DEFAULT_CONFIG = {
   cdnBase: 'https://cdn.jsdelivr.net/gh/zgy-beep/ui-kit@main',
   lastBackupTime: null,
   lastBackupStatus: null,
+  // 定时备份的「上次尝试时间」：失败时 lastBackupTime 不会更新，
+  // 缺了它就会每个巡检周期对坏配置无限重试（内部状态，不由前端设置）
+  lastBackupAttemptTime: null,
 };
 
 export class ConfigManager {
   static instances = new Map();
+
+  /**
+   * 清空按用户缓存的配置实例
+   * ------------------------------------------------------------------
+   * 插件热重载时若不清理，静态 Map 会复用旧实例（含旧凭据与旧内存态）。
+   */
+  static clearInstances() {
+    ConfigManager.instances.clear();
+  }
 
   /**
    * 为指定请求用户获取独立的 ConfigManager 实例 (具备多用户隔离与全局底座模板兜底)

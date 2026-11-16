@@ -43,11 +43,14 @@ export class SharedService {
     const key = String(sharedDir || '');
     const previous = this.metaLocks.get(key) || Promise.resolve();
     const current = previous.then(task, task);
-    this.metaLocks.set(key, current.catch(() => {}));
+    // 队尾存 catch 后的 Promise 以免 rejection 变成 unhandled；清理时比较的
+    // 必须是同一个对象，否则 `=== current` 恒为 false，Map 永不回收。
+    const tail = current.catch(() => {});
+    this.metaLocks.set(key, tail);
     try {
       return await current;
     } finally {
-      if (this.metaLocks.get(key) === current) {
+      if (this.metaLocks.get(key) === tail) {
         this.metaLocks.delete(key);
       }
     }
@@ -229,12 +232,9 @@ export class SharedService {
         throw err;
       }
 
-      // 删除共享区文件（不存在也视为成功，保持幂等）
-      try {
-        await client.delete(`${sharedDir}/${fileName}`);
-      } catch (err) {
-        console.warn(`[ST-WebDAV] 删除共享区文件失败（忽略）: ${fileName}`, err.message);
-      }
+      // 删除失败必须原样上抛：若仍把条目从索引里移除，远端会留下孤儿文件，
+      // 且此后无法通过索引再次撤回。client.delete 对 404 视为成功，幂等语义不变。
+      await client.delete(`${sharedDir}/${fileName}`);
 
       if (meta[fileName]) {
         delete meta[fileName];

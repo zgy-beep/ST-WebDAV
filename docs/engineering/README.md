@@ -98,8 +98,7 @@ AGENTS.md §6（铁律：不在本地改写）
 **接入 git hook（可选）：**
 
 ```bash
-# Linux / macOS
-cp scripts/validate-commit-msg.mjs scripts/
+# Linux / macOS（校验脚本就在仓库内，直接引用即可，无需复制）
 cat > .git/hooks/commit-msg << 'EOF'
 #!/bin/sh
 node scripts/validate-commit-msg.mjs "$1"

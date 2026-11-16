@@ -14,6 +14,7 @@ export class SchedulerService {
     this.configManager = configManager;
     this.timer = null;
     this.initTimeout = null;
+    this.running = false;
     this.checkIntervalMs = 30 * 60 * 1000; // 每 30 分钟检查一次是否满足备份间隔
   }
 
@@ -46,20 +47,29 @@ export class SchedulerService {
   }
 
   async checkAndRun() {
+    // setInterval 不会 await 上一轮：多用户 + 大备份时单轮可能超过 30 分钟，
+    // 重叠触发会重复发起 WebDAV 请求（虽被 JobLock 挡住，仍浪费带宽与日志）。
+    if (this.running) return;
+    this.running = true;
     try {
       const dataRoot = globalThis.DATA_ROOT || path.join(process.cwd(), 'data');
       const targets = [];
 
-      // 1. 默认用户账号
       const defaultUserDir = path.join(dataRoot, 'default-user');
-      targets.push({
-        handle: 'default-user',
-        directories: { root: fs.existsSync(defaultUserDir) ? defaultUserDir : dataRoot },
-      });
-
-      // 2. 多用户环境下的全部独立账号 (_users/*)
       const multiUsersDir = path.join(dataRoot, '_users');
-      if (fs.existsSync(multiUsersDir)) {
+      const hasMultiUsers = fs.existsSync(multiUsersDir);
+
+      // 多用户部署下 dataRoot 里没有 default-user 目录。此前会把整个 dataRoot
+      // 当作默认用户的数据根目录，full 备份的 glob 会扫到 _users/**，把全站
+      // 所有账号的数据打进同一个包。此时只巡检 _users 下的真实账号。
+      if (fs.existsSync(defaultUserDir) || !hasMultiUsers) {
+        targets.push({
+          handle: 'default-user',
+          directories: { root: fs.existsSync(defaultUserDir) ? defaultUserDir : dataRoot },
+        });
+      }
+
+      if (hasMultiUsers) {
         try {
           const entries = await fs.promises.readdir(multiUsersDir, { withFileTypes: true });
           for (const entry of entries) {
@@ -78,6 +88,8 @@ export class SchedulerService {
       }
     } catch (err) {
       console.warn('[ST-WebDAV] 自动化定时备份巡检异常:', err.message);
+    } finally {
+      this.running = false;
     }
   }
 
@@ -90,14 +102,27 @@ export class SchedulerService {
 
       const intervalHours = Number(userConfig.get('autoBackupIntervalHours')) || 24;
       const lastTimeStr = userConfig.get('lastBackupTime');
+      const now = Date.now();
 
       if (lastTimeStr) {
         const lastTime = new Date(lastTimeStr).getTime();
-        const now = Date.now();
         const diffHours = (now - lastTime) / (3600 * 1000);
         if (diffHours < intervalHours) {
           return; // 尚未到达下次备份周期
         }
+      }
+
+      // 失败退避：备份失败时只写 lastBackupStatus，不写 lastBackupTime。
+      // 若不记录尝试时间，坏配置会每 30 分钟被无限重试且不会收敛。
+      const lastAttempt = new Date(userConfig.get('lastBackupAttemptTime') || 0).getTime();
+      const retryDelayMs = Math.min(intervalHours * 3600 * 1000, 60 * 60 * 1000);
+      if (Number.isFinite(lastAttempt) && lastAttempt > 0 && now - lastAttempt < retryDelayMs) {
+        return;
+      }
+      try {
+        userConfig.update({ lastBackupAttemptTime: new Date(now).toISOString() });
+      } catch (updateErr) {
+        console.warn('[ST-WebDAV] 记录定时备份尝试时间失败:', updateErr.message);
       }
 
       // 为每个用户构造独立的 WebDavClient

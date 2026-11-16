@@ -47,7 +47,10 @@ function getClientForUser(cfg) {
  * @param {Error} err
  */
 function sendJobError(res, err) {
-  res.status(isJobBusyError(err) ? HTTP_CONFLICT : 500).json({ error: err.message });
+  const payload = { error: err.message };
+  // 还原写盘阶段失败时把回滚快照路径一并回传，否则用户拿不到恢复入口
+  if (err.rollbackPath) payload.rollbackPath = err.rollbackPath;
+  res.status(isJobBusyError(err) ? HTTP_CONFLICT : 500).json(payload);
 }
 
 /**
@@ -87,13 +90,31 @@ export async function exit() {
     schedulerService.stop();
   }
 
-  const deadline = Date.now() + 10000;
+  // PUT 超时上限是 max(timeoutMs*4, 60000)，原先只等 10 秒，大包上传必然
+  // 被截断并留下远端半成品。对齐到 60 秒，超时后明确告警而不是假装收尾完成。
+  const EXIT_WAIT_MS = 60000;
+  const deadline = Date.now() + EXIT_WAIT_MS;
+  let settled = false;
   while (Date.now() < deadline) {
     const backupBusy = backupService?.activeBackups?.size > 0;
     const restoreBusy = restoreService?.activeRestores?.size > 0;
-    if (!backupBusy && !restoreBusy && !JobLock.hasActiveJobs) break;
+    if (!backupBusy && !restoreBusy && !JobLock.hasActiveJobs) {
+      settled = true;
+      break;
+    }
     await new Promise(resolve => setTimeout(resolve, 200));
   }
+  if (!settled) {
+    console.warn('[ST-WebDAV] 卸载等待超时，仍有在途任务，远端可能残留半成品备份');
+  }
+
+  // 热重载时复用模块级/静态缓存会把旧凭据与旧索引带回新实例
+  testRateBuckets.clear();
+  ConfigManager.clearInstances();
+  backupService?.metaCache?.clear();
+  backupService?.metaLocks?.clear();
+  sharedService?.metaCache?.clear();
+  sharedService?.metaLocks?.clear();
 
   console.log(`[${info.name}] Plugin unloaded.`);
 }
@@ -114,7 +135,9 @@ const testRateBuckets = new Map();
  * @returns {boolean} true 表示允许继续
  */
 function allowTestRequest(requestUser) {
-  const key = requestUser?.handle || requestUser?.profile?.handle || 'default-user';
+  // 与用户隔离 / JobLock 使用同一套 handle 解析（含从 _users/<handle> 反推），
+  // 否则宿主只注入 directories.root 的账号会共用一个 default-user 桶，互相耗尽配额。
+  const key = getUserInfo(requestUser).handle || 'default-user';
   const now = Date.now();
   const bucket = testRateBuckets.get(key) || [];
 
@@ -222,6 +245,13 @@ function registerRoutes(router) {
 
   // —— 4. 执行备份 (使用当前用户独立 Client 与 Config，防多租户串扰) ——
   router.post('/backup', async (req, res) => {
+    // scope 会进入远端文件名：非法值既会误走全量分支，也能借 `..` 逃出目标目录。
+    // 服务层还有一道白名单，这里提前返回 400 让客户端看到明确的语义。
+    const requestedScope = req.body?.scope;
+    if (requestedScope !== undefined && requestedScope !== null
+      && !['core', 'full', 'custom'].includes(requestedScope)) {
+      return res.status(400).json({ error: '无效的备份范围，仅支持 core / full / custom' });
+    }
     try {
       const cfg = ConfigManager.forUser(req.user);
       const userClient = getClientForUser(cfg);
@@ -406,12 +436,19 @@ function registerRoutes(router) {
       }
 
       await userClient.delete(`${remoteDir}/${safeName}`);
-      // 同步清理远端元数据字典
-      await backupService.removeRemoteMeta(remoteDir, [safeName], userClient);
+      // 同步清理远端元数据字典；索引写回失败不能把「已删除」误报成服务端故障
+      const warnings = [];
+      try {
+        await backupService.removeRemoteMeta(remoteDir, [safeName], userClient);
+      } catch (metaErr) {
+        warnings.push(`元数据索引清理失败: ${metaErr.message}`);
+      }
 
-      res.json({ success: true, message: `已从 WebDAV 删除 ${safeName}` });
+      res.json({ success: true, warnings, message: `已从 WebDAV 删除 ${safeName}` });
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      // unshare 的 403 是权限语义，必须原样回传，否则前端的 403 分支不会生效
+      const status = err.status === 403 ? 403 : (isJobBusyError(err) ? HTTP_CONFLICT : 500);
+      res.status(status).json({ error: err.message });
     }
   });
 

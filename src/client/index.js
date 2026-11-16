@@ -440,7 +440,12 @@
     // 如果因 CSRF Token 失效导致 403，则自动刷新 Token 重试一次。
     // 权限类 403（如「无权取消分享」）不是 Token 问题，必须直接抛出，避免无谓重试。
     if (resp.status === 403 && method !== 'GET' && !isRetry) {
-      const isPermission = /权限|无权|not permitted|forbidden|permission/i.test(String(data?.error || data?.message || ''));
+      const permissionPattern = new RegExp(
+        '权限|无权|拒绝操作|不在共享区索引|not permitted|forbidden|permission',
+        'i',
+      );
+      const responseText = String(data?.error || data?.message || '');
+      const isPermission = permissionPattern.test(responseText);
       if (!isPermission) {
         console.warn('[ST-WebDAV] CSRF Token 可能已失效，正在刷新并重试...');
         cachedCsrfToken = '';
@@ -960,9 +965,15 @@
           pollTimer = null;
         }
         const fileName = res?.fileName || '';
+        const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
         progressBar.setValue(100);
         progressText.textContent = fileName ? `备份成功: ${fileName}` : '备份成功: 已完成';
         toast(fileName ? `备份成功：${fileName}` : '备份成功', 'ok');
+        // 索引/轮转失败不阻断备份包上传，但也不能静默当成完全成功
+        if (warnings.length) {
+          progressText.textContent = `备份成功（有告警）: ${warnings[0]}`;
+          toast(`备份成功但有告警：${warnings[0]}`, 'warn');
+        }
 
         // 备份结束后 4 秒折叠进度区并重置文案
         progressCollapseTimer = setTimeout(resetProgress, 4000);
@@ -1933,7 +1944,8 @@
         }
       }
     } catch (err) {
-      toast('配置加载失败，请稍后重试', 'warn');
+      // 404 的可操作提示（enableServerPlugins）不能被固定文案吞掉
+      toast(`配置加载失败：${err.message || '请稍后重试'}`, 'warn');
     }
   }
 

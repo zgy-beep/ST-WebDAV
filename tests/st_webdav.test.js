@@ -407,7 +407,9 @@ test('WebDavClient: 非法或畸形 Date XML 解析容错性测试', () => {
   const items = client.parsePropfindXml(sampleXml, 'https://dav.example.com/remote');
   assert.equal(items.length, 1);
   assert.equal(items[0].name, 'ST_Backup_invalid_date.zip');
-  assert.ok(items[0].lastModified, '应包含安全兜底日期');
+  // 原断言「应包含安全兜底日期」把 bug 当成了期望行为：用解析时刻兜底会让
+  // 每次 list 的时间都变，历史轮转排序失真甚至删掉最新备份。未知即留空。
+  assert.equal(items[0].lastModified, '', '畸形日期且文件名无时间戳时应标记为未知时间');
 });
 
 test('ConfigManager: 白名单过滤与原型链污染拦截测试', () => {
