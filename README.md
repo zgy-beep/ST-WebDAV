@@ -150,4 +150,4 @@ ln -s ../../../plugins/st-webdav public/scripts/extensions/third-party/ST-WebDAV
 ## 开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源发布。
-UI 规范遵守 [SillyTavern NVUI Kit](https://github.com/zgy-beep/ui-kit) 设计契约（内置 v2.8.0 离线副本）。
+UI 规范遵守 [SillyTavern NVUI Kit](https://github.com/zgy-beep/ui-kit) 设计契约（内置 v3.1.0 离线副本）。

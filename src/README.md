@@ -33,7 +33,7 @@ src/
 ## ui-kit 副本
 
 `src/client/vendor/ui-kit/` 是上游 [`zgy-beep/ui-kit`](https://github.com/zgy-beep/ui-kit)
-的内置副本（当前 v2.8.0），**只读**。
+的内置副本（当前 v3.1.0），**只读**。
 
 - 禁止修改其中任何文件；发现缺陷走上游 issue 流程（`docs/ui-kit/issue-reporting.md`）。
 - 禁止用 `!important` / 内联样式 / 覆写类名的方式在业务侧给 kit 打补丁。

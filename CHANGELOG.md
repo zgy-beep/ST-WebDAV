@@ -7,6 +7,14 @@
 
 ## [未发布]
 
+### 变更
+- **UI Kit 升级至 v3.1.0**：内置 `src/client/vendor/ui-kit/` 三资产整组覆盖为上游 tag
+  `v3.1.0` 原始 blob（SHA256 逐字节一致，仍不内置 `tokens.json`，见 ADR-003）。从 v2.8.0
+  跨 6 个版本（v2.8.1~v3.1.0，含 v3.0.0 MAJOR）；v3 四类破坏性变更经逐条核对均不触及本项目
+  （不读 `panel.style.width`、不自存 `nvui_state`、无面板宽高覆盖、不遍历 `tokens.json`）。
+  同步 `NVUI_MIN_VERSION` = 3.1.0；自检 `expect` 改为传实际加载版本，避免宿主复用更新版本时
+  误报 `version-mismatch`；浏览器冒烟测试与文档版本引用改为从副本动态读取 / 同步到 3.1.0
+
 ## [1.4.0] - 2026-10-27
 
 ### 新增

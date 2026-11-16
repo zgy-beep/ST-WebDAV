@@ -1,5 +1,5 @@
 /**
- * ST-WebDAV 前端扩展 · 基于 SillyTavern NVUI Kit v2.8.0 规范
+ * ST-WebDAV 前端扩展 · 基于 SillyTavern NVUI Kit v3.1.0 规范
  * -------------------------------------------------------------
  * 1. 优先加载本地 Vendored UI-Kit (tokens.css, components.css, nvui-api.js)，支持离线并安全降级；
  * 2. 严格遵循面板布局标准与无障碍契约 (dialog.nvui-tl, role, aria-*)；
@@ -14,7 +14,7 @@
   'use strict';
 
   const DEFAULT_CDN = 'https://cdn.jsdelivr.net/gh/zgy-beep/ui-kit@main';
-  const NVUI_MIN_VERSION = '2.8.0';
+  const NVUI_MIN_VERSION = '3.1.0';
   // 标签页顺序固定，桌面 tabs 与手机 bottomNav 共用同一份 key 顺序
   const TAB_KEYS = ['backup', 'history', 'settings'];
 
@@ -218,7 +218,7 @@
   }
 
   /**
-   * UI Kit 运行时自检（ui-kit v2.8.0+）
+   * UI Kit 运行时自检（ui-kit v2.8.0+，内置副本 v3.1.0）
    * ------------------------------------------------------------------
    * 多扩展共存 / CDN 降级 / 缓存命中时，kit 的 CSS 与 JS 版本可能不一致，
    * 这类问题不抛错，只表现为样式静默失效。调用 kit 的 selfCheck 把
@@ -234,7 +234,11 @@
         renderKitDiagnostics();
         return;
       }
-      const result = kit.selfCheck({ expect: NVUI_MIN_VERSION });
+      // expect 用「实际加载到的版本」而非最低要求：宿主复用更新版本时，
+      // 传最低版本会被 kit 精确匹配判为 version-mismatch 而误报。
+      // CSS/JS 错配仍由 kit 内部的 css-version-mismatch 独立守护。
+      const expected = kit.version || NVUI_MIN_VERSION;
+      const result = kit.selfCheck({ expect: expected });
       kitSelfCheckResult = result;
       renderKitDiagnostics();
       const issues = (Array.isArray(result?.issues) ? result.issues : [])
@@ -272,7 +276,7 @@
       ]);
 
       if (!vendoredScriptLoaded) {
-        // 强制重载：以本地 2.8.0 覆盖宿主的旧版本
+        // 强制重载：以本地 3.1.0 覆盖宿主的旧版本
         await loadScript(`${localVendorBase}/nvui-api.js`, 'nvui-js-api-local', true);
         vendoredScriptLoaded = true;
       }

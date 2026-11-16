@@ -1,7 +1,7 @@
 /**
  * SillyTavern 插件通用 UI Kit · 组件样式
  * ------------------------------------------------------------------
- * 版本：ui-kit v2.8.0；依赖：tokens.css（必须先引入或先拼进来）
+ * 版本：ui-kit v3.1.0；依赖：tokens.css（必须先引入或先拼进来）
  *
  * 本目录是独立项目（自带 package.json / LICENSE / CHANGELOG / test/），
  * 可整目录复制/移动到任意文件夹或仓库，不依赖任何外部文件。
@@ -293,11 +293,8 @@ dialog.nvui-tl > .nvui-toast-stack {
     display: none;
 }
 
+/* v3.0.0：flex / 对齐 / gap 由按钮组统一规则提供（见 §按钮组），这里只剩容器语义 */
 .nvui-modal-footer {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: var(--nvui-space-2);
     flex-shrink: 0;
     padding: var(--nvui-space-3) var(--nvui-space-4);
     border-top: 1px solid var(--nvui-glass-line);
@@ -447,11 +444,20 @@ dialog.nvui-tl > .nvui-toast-stack {
     width: 100%;
 }
 
-/* 按钮组：等宽换行（桌面并排、窄屏自动换行） */
-.nvui-btn-row {
+/* v3.0.0：按钮组的排版声明只写一次。
+   .nvui-actions（正式名）/ .nvui-btn-row（v2 旧名，v3.x 内保留 alias）/ 两个 footer
+   此前是四段几乎相同的 flex + gap，改一处要同步四处，行为差异也没人记得住。
+   差异只保留两处：操作区右对齐、.nvui-btn-row 内的按钮等宽。
+   用 :where() 包住 → 零 specificity，下游一条普通规则即可改回左对齐或自定义 gap。 */
+:where(.nvui-actions, .nvui-btn-row, .nvui-panel-footer, .nvui-modal-footer) {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: var(--nvui-space-2);
+}
+
+:where(.nvui-actions, .nvui-panel-footer, .nvui-modal-footer) {
+    justify-content: flex-end;
 }
 
 .nvui-btn-row > .nvui-btn {
@@ -468,14 +474,8 @@ dialog.nvui-tl > .nvui-toast-stack {
     margin-inline-start: 0;
 }
 
-/* v2.8.0 默认按钮组：不想记 .nvui-btn-row / footer 时的通用容器 */
-.nvui-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: flex-end;
-    gap: var(--nvui-space-2);
-}
+/* v3.0.0：.nvui-actions 的 flex / gap 已并入上面的按钮组统一规则（alias 关系），
+   这里不再重复声明，避免再次分叉。 */
 
 /* ==========================================================================
  * 6. 胶囊开关行（含酒馆宿主 checkbox 样式隔离 + 弹簧回弹）
@@ -717,6 +717,42 @@ dialog.nvui-tl > .nvui-toast-stack {
     min-width: 0;
     color: var(--nvui-text-2);
     font-size: var(--nvui-fs-md);
+}
+
+/* v2.9.0（GH-#18 B5）：多行文本 + 提示 / 错误消息。
+   textarea 用 .is-textarea 而不是 input.type —— 14 种原生 input 类型里没有多行文本，
+   意图由 data-nvui-type="textarea" 暴露（与 path 伪类型同一套路）。 */
+.nvui-input.is-textarea {
+    flex: 1 1 auto;
+    min-height: calc(var(--nvui-control-h) * 2);
+    line-height: var(--nvui-lh-normal);
+    /* 只允许纵向拉伸：横向拉伸会把行布局挤坏 */
+    resize: vertical;
+}
+
+/* 有消息时整行允许换行，消息独占一行并右对齐到输入框下方 */
+.nvui-input-row.is-msg {
+    flex-wrap: wrap;
+}
+
+.nvui-input-msg {
+    flex: 1 1 100%;
+    font-size: var(--nvui-fs-xs);
+    line-height: var(--nvui-lh-tight);
+    text-align: right;
+}
+
+.nvui-input-msg.is-hint {
+    color: var(--nvui-text-3);
+}
+
+/* 错误态只染文字与输入框边线，不改背景：底色变化在玻璃面板上会脏 */
+.nvui-input-msg.is-error {
+    color: var(--nvui-danger);
+}
+
+.nvui-input-row.is-error .nvui-input {
+    box-shadow: inset 0 0 0 1px var(--nvui-danger-line);
 }
 
 .nvui-input {
@@ -1474,6 +1510,33 @@ dialog.nvui-tl.nvui-theme-light select.nvui-input,
     animation: nvui-progress-indeterminate var(--nvui-shimmer-duration) var(--nvui-ease-standard) infinite;
 }
 
+/* v2.9.0（GH-#21 第 2 条）：可选可视标题与数值。
+   默认不生成；由 progress({ showLabel: true, showValue: true }) 产出外层容器，
+   轨道仍是原来的 .nvui-progress，既有 DOM / 类名 / aria 全部不变。
+   可视文本由 JS 标 aria-hidden —— 语义由轨道的 role=progressbar + aria-valuenow 承担。 */
+.nvui-progress-field {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--nvui-space-1) var(--nvui-space-2);
+}
+
+.nvui-progress-field > .nvui-progress {
+    flex: 1 1 100%;
+}
+
+.nvui-progress-field > [data-nvui-part="label"] {
+    font-size: var(--nvui-fs-xs);
+    color: var(--nvui-text-2);
+}
+
+.nvui-progress-field > [data-nvui-part="value"] {
+    margin-left: auto;
+    font-size: var(--nvui-fs-xs);
+    color: var(--nvui-text-2);
+    font-variant-numeric: tabular-nums;
+}
+
 /* ==========================================================================
  * 13. 悬浮面板（常驻入口 / 小工具窗；popover 级玻璃）
  * --------------------------------------------------------------------------
@@ -2107,9 +2170,12 @@ dialog.nvui-tl.nvui-theme-light select.nvui-input,
 .nvui-panel {
     display: flex;
     flex-direction: column;
-    /* v2.1.1：固定尺寸，折叠/展开内容不会改变面板外框（宽 720 上限、高 88vh） */
-    width: min(var(--nvui-panel-width), 100%);
-    height: var(--nvui-panel-max-h);
+    /* v2.1.1：固定尺寸，折叠/展开内容不会改变面板外框（宽 720 上限、高 88vh）
+       v3.0.0：尺寸载体由内联 px 改成 CSS 变量（--nvui-panel-w / --nvui-panel-h）。
+       变量留空时回落到 kit 默认值，因此「未设变量」与 v2.x「无内联宽高」视觉一致；
+       下游写普通 CSS 即可接管，不必再和元素上的内联声明抢优先级。 */
+    width: var(--nvui-panel-w, min(var(--nvui-panel-width), 100%));
+    height: var(--nvui-panel-h, var(--nvui-panel-max-h));
     max-height: var(--nvui-panel-max-h);
     min-height: 0;
     overflow: hidden;
@@ -2123,6 +2189,54 @@ dialog.nvui-tl.nvui-theme-light select.nvui-input,
     border-radius: var(--nvui-radius-xl);
     box-shadow: var(--nvui-shadow-modal);
     color: var(--nvui-text);
+}
+
+/* v2.9.0（GH-#18 B4）：可选调尺寸手柄。
+   仅在 createPanel({ resizable: true }) 时生成；默认不开，因此既有面板的视觉零变化。
+   手柄只负责把「用户想多大」翻译成内联 px，钳制与持久化仍走 persist.applyClamping()。 */
+.nvui-panel.is-resizable {
+    position: relative;
+}
+
+.nvui-resize {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    width: 18px;
+    height: 18px;
+    border-radius: var(--nvui-radius-sm);
+    cursor: nwse-resize;
+    /* 触屏拖拽不要被浏览器当成滚动 */
+    touch-action: none;
+    opacity: 0.42;
+    background-image: repeating-linear-gradient(
+        135deg,
+        var(--nvui-text-3) 0 1.5px,
+        transparent 1.5px 4px
+    );
+    background-clip: content-box;
+    padding: 4px;
+    box-sizing: border-box;
+}
+
+.nvui-resize:hover,
+.nvui-resize.is-dragging {
+    opacity: 0.85;
+}
+
+/* 键盘用户必须看得见焦点：统一走焦点环令牌，不自己写像素 */
+.nvui-resize:focus-visible {
+    opacity: 1;
+    outline: var(--nvui-focus-ring-w) solid var(--nvui-focus-ring-color);
+    outline-offset: var(--nvui-focus-ring-offset);
+}
+
+/* 减少动效偏好下尺寸变化不做过渡（本组件本就没有 transition，
+   留这条是为了将来加过渡时不会悄悄违背 prefers-reduced-motion） */
+@media (prefers-reduced-motion: reduce) {
+    .nvui-resize {
+        transition: none;
+    }
 }
 
 /* 浅色主题的面板态：玻璃更接近白色霜面，避免透明面板在亮背景上失去可读性 */
@@ -2306,11 +2420,31 @@ dialog.nvui-tl[data-nvui-glass="force"] .nvui-panel {
     display: none;
 }
 
+/* v2.9.0（GH-#21 第 3 条）：内容溢出时上下边缘渐隐，提示「还有内容」。
+   面板 body 自 v2.1.1 起隐藏滚动条，没有渐隐时纯视觉用户看不出可滚动。
+   data-nvui-fade 由 nvui-api.js 的 createScrollFade() 按滚动位置维护：
+   top = 上方还有内容，bottom = 下方还有内容，both = 两侧都有。
+   渐隐尺寸直接用 --nvui-space-4（16px），不新增 token；下游写
+   `.nvui-panel-body[data-nvui-fade] { mask-image: none; }` 即可关掉。 */
+.nvui-panel-body[data-nvui-fade="top"] {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, var(--nvui-text) var(--nvui-space-4));
+    mask-image: linear-gradient(to bottom, transparent 0, var(--nvui-text) var(--nvui-space-4));
+}
+
+.nvui-panel-body[data-nvui-fade="bottom"] {
+    -webkit-mask-image: linear-gradient(to top, transparent 0, var(--nvui-text) var(--nvui-space-4));
+    mask-image: linear-gradient(to top, transparent 0, var(--nvui-text) var(--nvui-space-4));
+}
+
+.nvui-panel-body[data-nvui-fade="both"] {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, var(--nvui-text) var(--nvui-space-4),
+        var(--nvui-text) calc(100% - var(--nvui-space-4)), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, var(--nvui-text) var(--nvui-space-4),
+        var(--nvui-text) calc(100% - var(--nvui-space-4)), transparent 100%);
+}
+
+/* v3.0.0：flex / 对齐 / gap 由按钮组统一规则提供（见 §按钮组），这里只剩容器语义 */
 .nvui-panel-footer {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: var(--nvui-space-2);
     flex-shrink: 0;
     padding: var(--nvui-space-3) var(--nvui-space-4);
     border-top: 1px solid var(--nvui-glass-line);
@@ -2445,6 +2579,11 @@ dialog.nvui-tl[data-nvui-glass="force"] .nvui-panel {
         gap: 2px;
         flex: 1 1 0;
         min-width: 0;
+        /* 触控尺寸下限（2026-11-16，GH-#21）：26px 满足 WCAG 2.5.8 AA 的 24px，
+           但低于 iOS 44pt / Material 48dp 的拇指建议。折中取 40px，
+           抽屉整体仅 +14px，不挤压内容区。改动需同步 test-ui-kit.js §5 与
+           test/host/smoke-panel.js 的实机断言。 */
+        min-height: 40px;
         padding: var(--nvui-space-15) 0;
         border: none;
         border-radius: var(--nvui-radius-sm);

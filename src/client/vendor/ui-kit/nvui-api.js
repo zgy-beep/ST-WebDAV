@@ -1,7 +1,7 @@
 /**
  * SillyTavern NVUI Kit · 可选运行时 API（零依赖）
  * ------------------------------------------------------------------
- * 版本：ui-kit v2.8.0（与 package.json / tokens.css / components.css 版本号保持一致）
+ * 版本：ui-kit v3.1.0（与 package.json / tokens.css / components.css 版本号保持一致）
  * 用途：给插件/其它软件一个「可调用的设计接口」——用函数创建符合本 Kit 规范的面板、
  *       标签页、折叠分组、开关行、输入行、进度条、吐司，自动带上布局标准、无障碍属性、
  *       动效降级与焦点管理，避免每个插件各写一套 DOM。
@@ -52,7 +52,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : this), function () {
     'use strict';
 
-    var VERSION = '2.8.0';
+    var VERSION = '3.1.0';
     var PANEL_CLASS = 'nvui-panel';
     var TOAST_LAYER_ID = 'nvui-api-toast-layer';
 
@@ -229,9 +229,38 @@
         return null;
     }
 
+    /* 活体监听计数（v2.9.0 / GH-#18 B2）。
+       只统计挂在**长寿命目标**（window / document / documentElement / body /
+       MediaQueryList）上的监听 —— 元素级监听随节点一起被回收，把它们也算进来
+       只会让计数只增不减，反而掩盖真泄漏（实测：面板按钮的 click 会让计数永远涨）。
+       kit 侧所有挂载 / 摘除都走 on() / off()，计数才是可信的。 */
+    var listenerCounts = Object.create(null);
+
+    function isGlobalListenerTarget(target) {
+        if (!target) return false;
+        if (typeof window !== 'undefined' && target === window) return true;
+        if (typeof document !== 'undefined'
+            && (target === document || target === document.documentElement || target === document.body)) {
+            return true;
+        }
+        if (typeof window !== 'undefined' && typeof window.MediaQueryList === 'function'
+            && target instanceof window.MediaQueryList) {
+            return true;
+        }
+        return false;
+    }
+
     function on(target, type, handler, options) {
+        if (!target || typeof target.addEventListener !== 'function') return handler;
         target.addEventListener(type, handler, options || false);
+        if (isGlobalListenerTarget(target)) listenerCounts[type] = (listenerCounts[type] || 0) + 1;
         return handler;
+    }
+
+    function off(target, type, handler, options) {
+        if (!target || typeof target.removeEventListener !== 'function') return;
+        target.removeEventListener(type, handler, options || false);
+        if (isGlobalListenerTarget(target) && listenerCounts[type] > 0) listenerCounts[type] -= 1;
     }
 
     /**
@@ -357,6 +386,60 @@
         head.focus();
     }
 
+    /**
+     * Tab / Shift+Tab 的焦点循环（focus trap，2026-11-16 实机冒烟后抽出）。
+     * 只把真正处在原生 Tab 序列里的节点算作首尾：tab 用 roving tabindex
+     * （未激活 tab 为 -1），若把它们也算进来，真正的最后一站会被误判成
+     * 「后面还有下一站」而放行默认 Tab —— 原生序列此时已走完，焦点直接落到宿主页面
+     * （复现：纯文本面板从激活 tab 按一次 Tab 即逃出面板）。
+     */
+    /* 面板内可 Tab 的元素（focus trap 与初始焦点共用一份，避免两处选择器漂移） */
+    var PANEL_FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+    function trapTabFocus(event, panel, focusableSelector) {
+        var items = Array.prototype.filter.call(
+            panel.querySelectorAll(focusableSelector),
+            function (node) { return isTrapFocusable(node) && node.tabIndex >= 0; }
+        );
+        if (!items.length) return;
+        var first = items[0];
+        var last = items[items.length - 1];
+        var current = document.activeElement;
+
+        if (!panel.contains(current)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus();
+            return;
+        }
+        if (items.indexOf(current) === -1) {
+            /* 焦点在面板容器自身或 tabindex=-1 的节点（如被点中的非激活 tab）上：
+               该方向在 DOM 里还有下一站就交回浏览器原生移动，没有才回卷，
+               否则会把「可去内容区」误拦成「回到首项」。 */
+            var hasNext = false;
+            var hasPrev = false;
+            for (var i = 0; i < items.length; i++) {
+                var rel = current.compareDocumentPosition(items[i]);
+                if (rel & Node.DOCUMENT_POSITION_FOLLOWING) hasNext = true;
+                else if (rel & Node.DOCUMENT_POSITION_PRECEDING) hasPrev = true;
+            }
+            if (!event.shiftKey && !hasNext) {
+                event.preventDefault();
+                first.focus();
+            } else if (event.shiftKey && !hasPrev) {
+                event.preventDefault();
+                last.focus();
+            }
+            return;
+        }
+        if (event.shiftKey && current === first) {
+            event.preventDefault();
+            last.focus();
+        } else if (!event.shiftKey && current === last) {
+            event.preventDefault();
+            first.focus();
+        }
+    }
+
     /* ---------------------- 设计令牌读取（含缓存） ---------------------- */
     /*
      * v2.4.0（NEW-10）：getToken() 原本每次调用都执行
@@ -403,19 +486,95 @@
         tokenCache = Object.create(null);
     }
 
+    /* ---------------------- 自动主题（v2.9.0 / GH-#18 B6） ---------------------- */
+    /*
+     * 下游普遍在写同一套胶水：监听 prefers-color-scheme、判断宿主是否浅色、
+     * 再自己 toggle `.nvui-theme-light`。setTheme('auto') 把它收进来。
+     *
+     * 双信号取**并集**：系统偏好浅色，**或**宿主自己套了 `.nvui-theme-light`
+     * （例如 ST 的浅色皮肤）→ 浅色。任一成立都不该继续给深色面板。
+     *
+     * 两个刻意的取舍：
+     * 1. 宿主信号在「切到 auto 的那一刻」采样，不做 MutationObserver ——
+     *    我们写的就是同一个类名，观察它只会把自己的写入当成宿主意图（实测会出现
+     *    「宿主套了浅色 → auto 保住 → 自己触发 observer → 立刻改回深色」的抖振）；
+     * 2. 采样时排除「本模块自己写的那个类」，否则 setTheme('light') 之后切 auto
+     *    会把上次的显式选择误判成宿主皮肤，系统深色下也回不到深色。
+     */
+    var themeAuto = {
+        host: null,
+        mq: null,
+        onMq: null,
+        active: false,
+        /* 宿主在 auto 生效前的浅色声明（采样一次） */
+        hostLightSignal: false,
+        /* 当前 body 上的 .nvui-theme-light 是不是本模块写的 */
+        selfAppliedLight: false,
+    };
+
+    function teardownAutoTheme() {
+        if (themeAuto.mq && themeAuto.onMq) off(themeAuto.mq, 'change', themeAuto.onMq);
+        themeAuto.mq = null;
+        themeAuto.onMq = null;
+        themeAuto.active = false;
+    }
+
+    function syncAutoTheme() {
+        if (!themeAuto.active || !themeAuto.host) return;
+        var systemLight = !!(themeAuto.mq && themeAuto.mq.matches);
+        var light = systemLight || themeAuto.hostLightSignal;
+        themeAuto.host.classList.toggle('nvui-theme-light', light);
+        themeAuto.selfAppliedLight = light;
+        /* 类名变了就必须让令牌缓存失效，否则 getToken() 还拿旧皮肤的值 */
+        invalidateTokenCache();
+    }
+
+    function applySolidOption(host, options) {
+        if (!options || typeof options.solid !== 'boolean') return;
+        if (options.solid) host.classList.add('nvui-solid');
+        else host.classList.remove('nvui-solid');
+    }
+
     /** 主题/实心切换：仅切类名，不写死任何颜色。
      *  v2.7.2：不再无条件清除 `.nvui-solid`（那是用户主动的实心偏好，不能被切主题抹掉）；
-     *  只有显式传 `options.solid` 时才切换实心类。 */
+     *  只有显式传 `options.solid` 时才切换实心类。
+     *  v2.9.0：新增 `'auto'` —— 跟随系统深浅 + 宿主浅色声明，matchMedia 变更即时生效。 */
     function setTheme(theme, options) {
         var host = (options && options.host) || (isDomAvailable() ? document.body : null);
         if (!host || !host.classList) { warn('setTheme(): 无效 host'); return; }
-        host.classList.remove('nvui-theme-light');
-        if (theme === 'light') host.classList.add('nvui-theme-light');
-        else if (theme && theme !== 'dark') warn('setTheme(): 未知主题');
-        if (options && typeof options.solid === 'boolean') {
-            if (options.solid) host.classList.add('nvui-solid');
-            else host.classList.remove('nvui-solid');
+
+        if (theme === 'auto') {
+            if (!isDomAvailable() || typeof window.matchMedia !== 'function') {
+                warn("setTheme('auto'): 当前环境没有 matchMedia，已回退到 dark");
+                theme = 'dark';
+            } else {
+                teardownAutoTheme();
+                themeAuto.host = host;
+                themeAuto.active = true;
+                /* 采样宿主信号时要排除自己写过的那个类（见上方注释 2） */
+                themeAuto.hostLightSignal = host.classList.contains('nvui-theme-light')
+                    && !themeAuto.selfAppliedLight;
+                themeAuto.mq = window.matchMedia('(prefers-color-scheme: light)');
+                themeAuto.onMq = function () { syncAutoTheme(); };
+                on(themeAuto.mq, 'change', themeAuto.onMq);
+                syncAutoTheme();
+                applySolidOption(host, options);
+                return;
+            }
         }
+
+        /* 显式 light / dark：摘掉 auto 的监听，主权交回调用方 */
+        teardownAutoTheme();
+        host.classList.remove('nvui-theme-light');
+        if (theme === 'light') {
+            host.classList.add('nvui-theme-light');
+            themeAuto.selfAppliedLight = true;
+        } else if (theme === 'dark') {
+            themeAuto.selfAppliedLight = false;
+        } else if (theme) {
+            warn('setTheme(): 未知主题');
+        }
+        applySolidOption(host, options);
         invalidateTokenCache();
     }
 
@@ -529,8 +688,8 @@
         }, 120);
         if (glassRecheckAttempts === 0) {
             if (window.addEventListener && document.readyState !== 'complete') {
-                window.addEventListener('load', function onLoad() {
-                    window.removeEventListener('load', onLoad);
+                on(window, 'load', function onLoad() {
+                    off(window, 'load', onLoad);
                     syncGlassFallback({ force: true });
                 }, { once: true });
             }
@@ -710,7 +869,7 @@
             /* NEW-44：若在退场期间已被重新 open，中止关闭流程 */
             if (!overlayEl.classList.contains('is-closing')) return;
             /* 退场监听必须摘除，防止监听器累积 */
-            try { overlayEl.removeEventListener('animationend', onAnimEnd); } catch (err) { /* 忽略 */ }
+            try { off(overlayEl, 'animationend', onAnimEnd); } catch (err) { /* 忽略 */ }
             overlayEl.hidden = true;
             overlayEl.classList.remove('is-closing');
             if (dialogEl.open) {
@@ -794,7 +953,11 @@
         'text', 'number', 'password', 'email', 'url', 'tel', 'search',
         'date', 'time', 'datetime-local', 'month', 'week', 'color', 'range', 'file',
     ];
-    var KIT_INPUT_TYPES = ['path'];
+    /* kit 伪类型：DOM 用别的元素或别的 type 承载，意图走 data-nvui-type。
+       v2.9.0（GH-#18 B5）新增 'textarea' —— 14 种原生 input 类型里没有多行文本。 */
+    var KIT_INPUT_TYPES = ['path', 'textarea'];
+    /* 消息节点 id 序号：同一批次创建多个输入行时 uniqueId() 还看不到未入文档的节点 */
+    var inputMsgSeq = 0;
 
     function normalizeInputType(type) {
         if (typeof type !== 'string' || !type) return 'text';
@@ -825,17 +988,24 @@
         if (!opts.label) warnOnce('inputRow-label', 'inputRow(): 缺少 label，将渲染空标签行');
         var row = el('label', 'nvui-input-row');
         var type = normalizeInputType(opts.type);
-        /* 伪类型 path：DOM 类型仍是 text，只靠 .is-path 类表现「路径框」 */
+        var isTextarea = type === 'textarea';
+        /* 伪类型 path / textarea：DOM 类型仍是 text / textarea，只靠 is-* 类表现 */
         var domType = type === 'path' ? 'text' : type;
-        var input = el('input', 'nvui-input' + (type === 'number' ? ' is-number' : (type === 'path' ? ' is-path' : '')));
-        input.type = domType;
-        if (type === 'path') {
+        var input;
+        if (isTextarea) {
+            input = el('textarea', 'nvui-input is-textarea');
+            input.rows = (typeof opts.rows === 'number' && opts.rows > 0) ? Math.round(opts.rows) : 3;
+        } else {
+            input = el('input', 'nvui-input' + (type === 'number' ? ' is-number' : (type === 'path' ? ' is-path' : '')));
+            input.type = domType;
+        }
+        if (type === 'path' || isTextarea) {
             /* 伪类型的意图用 data-* 承载：
                不覆盖 input.type 的 IDL 访问器 —— 覆盖会造成「DOM 属性是 text、JS 读出 path」
                的双真值，序列化 / cloneNode / 表单提交看到的是 text，而业务代码读到 path；
                且 setter 语义会错乱（写 number 后 getter 仍返回 path，读写永久不一致）。
                现在 DOM 与手写的 .is-path 路径框完全同构，意图由 dataset.nvuiType 暴露。 */
-            input.setAttribute('data-nvui-type', 'path');
+            input.setAttribute('data-nvui-type', type);
         }
         if (opts.value !== undefined && opts.value !== null) {
             try {
@@ -865,6 +1035,26 @@
                 opts.onChange(input.value);
             });
         }
+        /* v2.9.0（GH-#18 B5）：hint / error 各生成独立 id 的消息节点，
+           input 的 aria-describedby 指向它们（两个都传时按「提示在前、错误在后」并列）。
+           刻意不复用一个 id：读屏会把合并后的两段读成一串，调试时也分不清谁是谁。 */
+        var describedBy = [];
+        var appendMsg = function (text, kind) {
+            inputMsgSeq += 1;
+            var msgId = uniqueId('nvui-input-msg-' + inputMsgSeq);
+            var msg = el('span', 'nvui-input-msg is-' + kind, { id: msgId, text: text });
+            describedBy.push(msgId);
+            row.appendChild(msg);
+            if (kind === 'error') {
+                input.setAttribute('aria-invalid', 'true');
+                row.classList.add('is-error');
+            }
+            row.classList.add('is-msg');
+        };
+        if (opts.hint) appendMsg(opts.hint, 'hint');
+        if (opts.error) appendMsg(opts.error, 'error');
+        if (describedBy.length) input.setAttribute('aria-describedby', describedBy.join(' '));
+
         row.input = input;
         return row;
     }
@@ -969,12 +1159,38 @@
             syncActivity(initial);
         }
         track.appendChild(bar);
+        var valueNode = null;
         track.setValue = function (v) {
             var n = normalizeProgressValue(v);
             bar.style.width = n + '%';
             track.setAttribute('aria-valuenow', String(n));
+            if (valueNode) valueNode.textContent = n + '%';
             syncActivity(n);
         };
+        /* v2.9.0（GH-#21 第 2 条）：可选可视标题 / 数值，默认关闭。
+           关闭时返回值仍是 .nvui-progress 轨道，既有调用零变化；
+           开启时返回 .nvui-progress-field 容器（内含轨道），容器同样带 setValue()。
+           可视文本一律 aria-hidden —— 语义仍由轨道的 role=progressbar + aria-valuenow
+           承担，否则读屏会把同一进度播报两遍。 */
+        if (opts.showLabel || opts.showValue) {
+            var field = el('div', 'nvui-progress-field');
+            if (opts.showLabel) {
+                field.appendChild(el('span', null, {
+                    'data-nvui-part': 'label',
+                    text: (typeof opts.label === 'symbol' || !opts.label) ? '' : String(opts.label),
+                    'aria-hidden': 'true',
+                }));
+            }
+            /* 不确定进度没有确切数值：aria-valuenow 为 null，可视数值也不应编一个 */
+            if (opts.showValue && !opts.indeterminate) {
+                valueNode = el('span', null, { 'data-nvui-part': 'value', text: initial + '%', 'aria-hidden': 'true' });
+                field.appendChild(valueNode);
+            }
+            field.appendChild(track);
+            field.track = track;
+            field.setValue = function (v) { track.setValue(v); };
+            return field;
+        }
         return track;
     }
 
@@ -1014,7 +1230,7 @@
 
     function registerEscapeHandler(handler, isVisible, isConnected) {
         if (!escapeBound) {
-            document.addEventListener('keydown', onEscapeKey);
+            on(document, 'keydown', onEscapeKey);
             escapeBound = true;
         }
         /* NEW-29：支持 promote 动态将 entry 提升到栈顶；NEW-37：支持 isConnected 自动清理孤儿 */
@@ -1042,7 +1258,7 @@
             }
         }
         if (escapeStack.length === 0 && escapeBound) {
-            document.removeEventListener('keydown', onEscapeKey);
+            off(document, 'keydown', onEscapeKey);
             escapeBound = false;
         }
     }
@@ -1191,7 +1407,7 @@
             /* 已有 dialog：逐个挂上 open 属性观察 */
             scanForDialogs(document);
             hostModalScanObserver.observe(document.documentElement, { childList: true, subtree: true });
-            document.addEventListener('close', function () { syncHostModalState(); }, true);
+            on(document, 'close', function () { syncHostModalState(); }, true);
         } catch (err) {
             /* 观察器不可用时降级为「仅手动调用 syncHostModalState()」，不影响功能 */
             hostModalWatcherInstalled = false;
@@ -1321,9 +1537,9 @@
         var bSize = b.size;
         if (!aSize !== !bSize) return false;
         if (aSize && bSize) {
-            if (aSize.width !== bSize.width) return false;
-            if (aSize.height !== bSize.height) return false;
-            if (!!aSize.isMaximized !== !!bSize.isMaximized) return false;
+            if (aSize.w !== bSize.w) return false;
+            if (aSize.h !== bSize.h) return false;
+            if (aSize.mode !== bSize.mode) return false;
         }
         var aAcc = a.accordion;
         var bAcc = b.accordion;
@@ -1338,6 +1554,70 @@
             }
         }
         return true;
+    }
+
+    /**
+     * 布局状态的深拷贝与规范化（v2.9.0 / GH-#18 B1）。
+     *
+     * 两个用途：
+     * 1. `getLayoutState()` 必须返回游离副本 —— 否则下游一改返回值就污染了内部
+     *    `loadedState`，下一次 flush 会把这坨脏数据写进存储；
+     * 2. `setLayoutState()` 必须先规范化再落内存 —— 外部传入的对象可能带任意键、
+     *    把 `accordion` 传成数组、或 `width` 传成字符串。
+     *
+     * `timestamp` 是可选的存储元数据：有就保留，没有就不补（导出的布局态不该带时刻）。
+     */
+    /* v1 存档（`{ width, height, isMaximized }`）→ v2（`{ w, h, mode }`）。
+       v2 把「最大化」并进 mode：最大化本质是二维状态，留一个独立布尔字段会让
+       「w/h 还有没有意义」取决于另一个字段，读的人必须同时看两处。合并后语义单向：
+       mode 决定 w/h 是否生效（`normal` 全生效 / `maximized` 全不生效 /
+       `width-only` 只有 w 生效 / `off` 都不生效）。幂等 —— 已是 v2 原样返回。
+       导出给下游：把布局存进自己的 `extension_settings` 时同样需要迁移。 */
+    function migrateStateV1toV2(state) {
+        if (!state || typeof state !== 'object') return null;
+        if (state.version === 2) return state;
+        var out = {
+            version: 2,
+            timestamp: typeof state.timestamp === 'number' ? state.timestamp : Date.now(),
+            tab: (state.tab === undefined || state.tab === null) ? null : String(state.tab),
+            accordion: (state.accordion && typeof state.accordion === 'object') ? state.accordion : null,
+            size: null,
+        };
+        var size = state.size;
+        if (size && typeof size === 'object') {
+            out.size = {
+                w: (typeof size.w === 'number') ? size.w : ((typeof size.width === 'number') ? size.width : null),
+                h: (typeof size.h === 'number') ? size.h : ((typeof size.height === 'number') ? size.height : null),
+                mode: size.isMaximized ? 'maximized' : ((typeof size.mode === 'string' && size.mode) ? size.mode : 'normal'),
+            };
+        }
+        return out;
+    }
+
+    function cloneLayoutState(state) {
+        if (!state || typeof state !== 'object') return null;
+        var out = { version: 2 };
+        if (typeof state.timestamp === 'number') out.timestamp = state.timestamp;
+        if (state.size && typeof state.size === 'object') {
+            out.size = {
+                w: (typeof state.size.w === 'number' && !isNaN(state.size.w)) ? state.size.w : null,
+                h: (typeof state.size.h === 'number' && !isNaN(state.size.h)) ? state.size.h : null,
+                mode: (typeof state.size.mode === 'string' && state.size.mode) ? state.size.mode : 'normal',
+            };
+        } else {
+            out.size = null;
+        }
+        out.tab = (state.tab === undefined || state.tab === null) ? null : String(state.tab);
+        if (state.accordion && typeof state.accordion === 'object') {
+            /* 无原型承接：键可能是 "__proto__" / "constructor"（同 flushPersistSave） */
+            var acc = Object.create(null);
+            var keys = Object.keys(state.accordion);
+            for (var i = 0; i < keys.length; i++) acc[keys[i]] = !!state.accordion[keys[i]];
+            out.accordion = acc;
+        } else {
+            out.accordion = null;
+        }
+        return out;
     }
 
     /**
@@ -1398,6 +1678,60 @@
         return res;
     }
 
+    /* ---------------------- 面板尺寸载体（v3.0.0 / C1） ---------------------- */
+
+    /* 尺寸从「内联 px」改为「CSS 变量」。原因不是洁癖：内联 width/height 是作者级
+       声明，下游写 `height: 94vh` / `height: var(--nvui-panel-max-h)` 永远抢不过它，
+       #16 只是这个冲突的一个症状。变量同样在元素上，但只要不给 `!important`，
+       下游一条普通规则就能接管，kit 默认值与下游覆盖也自然分层。
+
+       v3.0.0 曾提供 `data-nvui-legacy-size` 过渡开关（命中时仍写内联 px），v3.1 已移除。
+       现在没有第二条写入路径：尺寸只走这两个变量，不要为「读 style.width 的下游」
+       再加回内联分支 —— 那会让下游 CSS 重新失去接管能力，等于退回 v2.x 的根本冲突。 */
+    var SIZE_VAR_W = '--nvui-panel-w';
+    var SIZE_VAR_H = '--nvui-panel-h';
+
+    /* w / h 接受 number（写 px）、字符串（calc(...) 等）、null（清空该维度）。
+       清空时连内联一起摘：下游脚本历史上可能直接写过 panel.style.width，
+       不清就会出现「变量没了、内联还在」的假回落。 */
+    function writePanelSize(panel, w, h) {
+        if (!panel || !panel.style) return;
+        var applyOne = function (prop, cssVar, value) {
+            var css = null;
+            if (typeof value === 'number' && isFinite(value)) css = Math.round(value) + 'px';
+            else if (typeof value === 'string' && value) css = value;
+            panel.style[prop] = '';
+            if (css === null) {
+                panel.style.removeProperty(cssVar);
+                return;
+            }
+            panel.style.setProperty(cssVar, css);
+        };
+        applyOne('width', SIZE_VAR_W, w);
+        applyOne('height', SIZE_VAR_H, h);
+    }
+
+    /* 读回「当前目标尺寸」。变量优先，其次兼容 v2.x 遗留的内联 px
+       （下游脚本可能仍在直接写 panel.style.width）。只认 px，calc 之类交给 CSS。 */
+    function readPanelSize(panel, axis) {
+        if (!panel || !panel.style) return null;
+        var raw = panel.style.getPropertyValue(axis === 'height' ? SIZE_VAR_H : SIZE_VAR_W);
+        if (!raw) raw = axis === 'height' ? panel.style.height : panel.style.width;
+        raw = String(raw || '').trim();
+        if (!raw || raw.indexOf('px') === -1) return null;
+        var n = parseInt(raw, 10);
+        return isNaN(n) ? null : n;
+    }
+
+    /* 把尺寸主权整个交回 CSS（移动端抽屉、销毁复位）。变量与内联都清。 */
+    function clearPanelSize(panel) {
+        if (!panel || !panel.style) return;
+        panel.style.width = '';
+        panel.style.height = '';
+        panel.style.removeProperty(SIZE_VAR_W);
+        panel.style.removeProperty(SIZE_VAR_H);
+    }
+
     /* ---------------------- 面板（布局标准） ---------------------- */
 
     /**
@@ -1425,33 +1759,359 @@
             }
         } catch (e) {}
     }
+    /* ------------------------------------------------------------------
+     * Accordion 注册表（G-01 从 createPanel 抽出的第一个子系统）
+     * 只依赖 ctx 显式声明的 8 个能力，不再直接捕获 createPanel 的闭包变量：
+     * panel / persistConfig() / loadedState() / isRestoring() / isDisposed() /
+     * schedulePersistSave / restoreFocus / sanitizeIdPart / warn。
+     * ------------------------------------------------------------------ */
+    function createAccordionRegistry(ctx) {
+        var panel = ctx.panel;
+        var accList = [];
+        var accBindings = [];
+        var autoKeyWarned = false;
 
-    function createPanel(options) {
-        var opts = options || {};
-        /* 宿主若全局禁用了 backdrop-filter，先恢复回退态，避免玻璃只剩半透明底色 */
-        syncGlassFallback();
-        var glassMode = normalizeGlassMode(opts.glass);
-        var effectiveGlassMode = glassMode;
-        var glassMediaCleanup = null;
-        /* 面板 id 会被派生出 -layer / -overlay / -title / -tab-* / -pane-* 等多个 DOM id，
-           所以它本身也必须是合法 id（不能含空格 / 引号 / < >）。 */
-        var id = uniqueId(sanitizeIdPart(opts.id || 'nvui-panel', 'nvui-panel'));
-        var opener = null;
+        function accordionHeadOf(accNode) {
+            if (accNode.head) return accNode.head;
+            return (accNode.querySelector ? accNode.querySelector('.nvui-acc-head') : null);
+        }
 
-        /* 宿主若全局禁用了 backdrop-filter，先做实心回退，避免玻璃只剩半透明底色 */
-        syncGlassFallback();
-        /* 宿主若正处于模态弹窗（showModal），kit 载体应主动让位而非硬压 */
-        syncHostModalState();
-        /* 装一次监听：宿主模态动态开关时自动降级/还原 */
-        installHostModalWatcher();
+        function bindAccordionEvent(target, type, handler, owner) {
+            if (!target || typeof target.addEventListener !== 'function') return null;
+            on(target, type, handler, false);
+            var binding = { target: target, type: type, handler: handler };
+            if (owner) {
+                if (!owner.bindings) owner.bindings = [];
+                owner.bindings.push(binding);
+            } else {
+                accBindings.push(binding);
+            }
+            return binding;
+        }
+
+        function unbindAccordionBinding(binding) {
+            if (!binding) return;
+            try { off(binding.target, binding.type, binding.handler, false); } catch (e) {}
+        }
+
+        function unbindAccordionItem(item) {
+            if (!item) return;
+            if (item.bindings) {
+                for (var i = 0; i < item.bindings.length; i++) {
+                    unbindAccordionBinding(item.bindings[i]);
+                }
+                item.bindings = [];
+            }
+            var node = item.node;
+            if (node && item.wrappedSetOpen && node.setOpen === item.wrappedSetOpen) {
+                try {
+                    if (item.hadSetOpenProp) node.setOpen = item.origSetOpen;
+                    else delete node.setOpen;
+                } catch (e) {}
+            }
+        }
+
+        function unbindAccordionEvents() {
+            for (var i = 0; i < accBindings.length; i++) {
+                unbindAccordionBinding(accBindings[i]);
+            }
+            accBindings = [];
+            for (var j = 0; j < accList.length; j++) {
+                unbindAccordionItem(accList[j]);
+            }
+            accList = [];
+        }
+
+        /* 纯 DOM 折叠条的行为补齐：只切 .is-open 与 aria-expanded，不重建 DOM。
+         * 注意：setOpen 一定要补（恢复 / clearLayoutState 要调用它），但**点击**只在
+         * 调用方显式要求（bind: true）时才接管 —— 否则极易与插件自己的委托监听叠加成
+         * 双重 toggle。节点已有 setOpen 时一律不接管点击，只包保存钩子。 */
+        function ensureAccordionBehavior(accNode, bindClick, owner) {
+            if (typeof accNode.setOpen === 'function') return false;
+            accNode.setOpen = function (v) {
+                var open = !!v;
+                accNode.classList.toggle('is-open', open);
+                var h = accordionHeadOf(accNode);
+                if (h && typeof h.setAttribute === 'function') {
+                    h.setAttribute('aria-expanded', open ? 'true' : 'false');
+                }
+                if (!open) ctx.restoreFocus(accNode);
+            };
+            if (bindClick === true) {
+                bindAccordionEvent(accordionHeadOf(accNode), 'click', function () {
+                    accNode.setOpen(!accNode.classList.contains('is-open'));
+                }, owner);
+            }
+            return true;
+        }
+
+        function findAccordionItem(accNode) {
+            for (var i = 0; i < accList.length; i++) {
+                if (accList[i].node === accNode) return accList[i];
+            }
+            return null;
+        }
+
+        function findAccordionItemById(accId) {
+            for (var i = 0; i < accList.length; i++) {
+                if (accList[i].id === accId) return accList[i];
+            }
+            return null;
+        }
+
+        function accordionIdTaken(candidate) {
+            return !!findAccordionItemById(candidate);
+        }
+
+        function isAccordionItemLive(item) {
+            return !!(item && item.node && panel.contains && panel.contains(item.node));
+        }
+
+        /** 稳定键推导：显式 id > DOM id > data-nvui-acc-key；都没有返回 null。
+         *  持久化键只是普通对象键，不需要满足 DOM id 语法；这里保留原始键，
+         *  否则不同中文/非 ASCII 键会被 ctx.sanitizeIdPart 折叠成同一个键。 */
+        function deriveAccordionId(accNode, explicitId) {
+            if (explicitId !== undefined && explicitId !== null && String(explicitId) !== '') {
+                return String(explicitId);
+            }
+            if (accNode.id) return String(accNode.id);
+            if (typeof accNode.getAttribute === 'function') {
+                var dataKey = accNode.getAttribute('data-nvui-acc-key');
+                if (dataKey) return String(dataKey);
+            }
+            return null;
+        }
+
+        /** 兜底键：面板内 .nvui-acc 的 DOM 顺序，比 accList.length+1 更可复现 */
+        function autoAccordionId(accNode) {
+            var all = panel.querySelectorAll ? panel.querySelectorAll('.nvui-acc') : null;
+            var idx = all ? Array.prototype.indexOf.call(all, accNode) : -1;
+            if (idx < 0) idx = accList.length;
+            return 'acc_auto_' + (idx + 1);
+        }
+
+        /** 生成键的唯一化：已被活动节点占用时追加序号；只被脱离节点占用时
+         *  返回原键，由 panelTrackAccordion 走「替换旧条目」路径。 */
+        function uniqueAccordionId(base) {
+            var rootId = String(base || 'acc');
+            var candidate = rootId;
+            var suffix = 2;
+            while (true) {
+                var item = findAccordionItemById(candidate);
+                if (!item || !isAccordionItemLive(item)) return candidate;
+                candidate = rootId + '-' + suffix;
+                suffix += 1;
+            }
+        }
+
+        /** 工厂标题兜底键：ASCII 标题保留 v2.5 的 sanitize 结果（避免无谓迁移），
+         *  含非 ASCII 的标题保留原始标题（中文标题不再全部折叠成 "__"）。 */
+        function titleAccordionId(title, fallback) {
+            var raw = (title === null || title === undefined) ? '' : String(title);
+            if (!raw) return uniqueAccordionId(fallback);
+            if (/[^\x00-\x7F]/.test(raw)) return uniqueAccordionId(raw);
+            return uniqueAccordionId(ctx.sanitizeIdPart(raw, fallback));
+        }
+
+        function removeAccordionItem(item) {
+            var idx = accList.indexOf(item);
+            if (idx >= 0) accList.splice(idx, 1);
+            unbindAccordionItem(item);
+        }
+
+        function registerAccordionItem(item) {
+            var accNode = item.node;
+            accList.push(item);
+            if (ctx.persistConfig() && ctx.persistConfig().accordion && ctx.loadedState() && ctx.loadedState().accordion
+                && Object.prototype.hasOwnProperty.call(ctx.loadedState().accordion, item.id)
+                && typeof ctx.loadedState().accordion[item.id] === 'boolean') {
+                accNode.setOpen(ctx.loadedState().accordion[item.id]);
+            }
+            var head = accordionHeadOf(accNode);
+            if (head) {
+                /* 只负责「点击后落盘」；开合行为由工厂或 ensureAccordionBehavior 提供 */
+                bindAccordionEvent(head, 'click', function () {
+                    if (ctx.persistConfig() && ctx.persistConfig().accordion && !ctx.isRestoring() && !ctx.isDisposed()) {
+                        ctx.schedulePersistSave();
+                    }
+                }, item);
+            }
+            var baseSetOpen = accNode.setOpen;
+            var wrappedSetOpen = function (v) {
+                baseSetOpen.call(accNode, v);
+                /* 调用方自带的 setOpen 未必处理焦点回收，这里统一兜底（Issue #13）。 */
+                if (!v) ctx.restoreFocus(accNode);
+                if (ctx.persistConfig() && ctx.persistConfig().accordion && !ctx.isRestoring() && !ctx.isDisposed()) {
+                    ctx.schedulePersistSave();
+                }
+            };
+            accNode.setOpen = wrappedSetOpen;
+            item.wrappedSetOpen = wrappedSetOpen;
+        }
+
+        function panelTrackAccordion(accNode, explicitId, options) {
+            if (!accNode || accNode.nodeType !== 1 || !accNode.classList || !accNode.classList.contains('nvui-acc')) {
+                ctx.warn('trackAccordion(): 传入节点不是 .nvui-acc 元素，已忽略');
+                return null;
+            }
+            /* 已挂在别的 kit 面板里的折叠条不越界接管（尚未插入 DOM 的节点不受影响） */
+            if (typeof accNode.closest === 'function') {
+                var ownerPanel = accNode.closest('.nvui-panel');
+                if (ownerPanel && ownerPanel !== panel) {
+                    ctx.warn('trackAccordion(): 该折叠条属于另一个面板，已忽略（每个面板只接管自己的内容）');
+                    return null;
+                }
+            }
+            /* 已连接却不在本面板：外部容器 / 其它文档，拒绝；
+               detached 节点保持既有契约（允许插入前预注册）。 */
+            if (accNode.isConnected && !panel.contains(accNode)) {
+                ctx.warn('trackAccordion(): 该折叠条不在本面板内，已忽略（每个面板只接管自己的内容）');
+                return null;
+            }
+            /* 已销毁的面板不再接受新接管，也不再挂任何监听 */
+            if (ctx.isDisposed()) return null;
+            /* 允许省略 id：trackAccordion(node, { bind: false }) */
+            if (explicitId && typeof explicitId === 'object') {
+                options = options || explicitId;
+                explicitId = undefined;
+            }
+            var existing = findAccordionItem(accNode);
+            if (existing) {
+                var wanted = deriveAccordionId(accNode, explicitId);
+                if (wanted && wanted !== existing.id) {
+                    ctx.warn('trackAccordion(): 节点已注册为 "' + existing.id + '"，忽略新 id "' + wanted + '"（首次注册优先）');
+                }
+                return existing.id;
+            }
+            var opt = (options && typeof options === 'object') ? options : {};
+            /* 行为补齐与持久化分离：即使不持久化，注入的折叠条也应该点得动 */
+            if (!ctx.persistConfig() || !ctx.persistConfig().accordion) {
+                ensureAccordionBehavior(accNode, opt.bind, null);
+                return null;
+            }
+
+            var accId = deriveAccordionId(accNode, explicitId);
+            if (!accId) {
+                accId = uniqueAccordionId(autoAccordionId(accNode));
+                if (!autoKeyWarned) {
+                    autoKeyWarned = true;
+                    ctx.warn('trackAccordion(): 折叠条缺少稳定键（id / data-nvui-acc-key），已按面板内顺序生成 "' + accId + '"；DOM 顺序变化会导致状态错位，建议注入时给出 id');
+                }
+            }
+            var idItem = findAccordionItemById(accId);
+            if (idItem) {
+                if (isAccordionItemLive(idItem)) {
+                    ctx.warn('trackAccordion(): id "' + accId + '" 已被另一折叠条占用，本条不注册（避免状态互相覆盖）');
+                    return null;
+                }
+                /* 同稳定键的新节点替换已经脱离本面板的旧条目：
+                   先解绑旧节点的 kit 监听并恢复它的 setOpen，再登记新节点。 */
+                removeAccordionItem(idItem);
+            }
+
+            var item = {
+                id: accId,
+                node: accNode,
+                bindings: [],
+                hadSetOpenProp: Object.prototype.hasOwnProperty.call(accNode, 'setOpen'),
+                origSetOpen: accNode.setOpen,
+                wrappedSetOpen: null,
+            };
+            ensureAccordionBehavior(accNode, opt.bind, item);
+            registerAccordionItem(item);
+            return accId;
+        }
+
+        function panelAdoptAccordions(root, options) {
+            if (!root || typeof root.querySelectorAll !== 'function') {
+                ctx.warn('adoptAccordions(): 需要传入元素 / DocumentFragment 容器，已忽略');
+                return 0;
+            }
+            var doc = panel.ownerDocument;
+            if (root === doc || (doc && (root === doc.documentElement || root === doc.body))) {
+                ctx.warn('adoptAccordions(): 拒绝扫描 document / body，请传入本面板的容器（如 panel.body）');
+                return 0;
+            }
+            /* 已连接的外部容器拒绝；detached 元素 / DocumentFragment 允许预注册。 */
+            if (root.isConnected && root !== panel && !panel.contains(root)) {
+                ctx.warn('adoptAccordions(): 容器不在本面板内，已忽略（每个面板只接管自己的内容）');
+                return 0;
+            }
+            var count = 0;
+            function adoptNode(node) {
+                var known = !!findAccordionItem(node);
+                var id = panelTrackAccordion(node, undefined, options);
+                if (id && !known) count += 1;
+            }
+            /* root 自身就是折叠条时也要接管（不能只扫后代） */
+            if (root.nodeType === 1 && root.classList && root.classList.contains('nvui-acc')) {
+                adoptNode(root);
+            }
+            var nodes = root.querySelectorAll('.nvui-acc');
+            for (var i = 0; i < nodes.length; i++) {
+                adoptNode(nodes[i]);
+            }
+            return count;
+        }
+
+        return {
+            list: accList,
+            headOf: accordionHeadOf,
+            ensureBehavior: ensureAccordionBehavior,
+            findItem: findAccordionItem,
+            findById: findAccordionItemById,
+            isLive: isAccordionItemLive,
+            uniqueId: uniqueAccordionId,
+            titleId: titleAccordionId,
+            remove: removeAccordionItem,
+            track: panelTrackAccordion,
+            adopt: panelAdoptAccordions,
+            unbindAll: unbindAccordionEvents,
+        };
+    }
+
+
+
+    /* ---------------------- 面板持久化子系统（G-01 第二步） ---------------------- */
+    /*
+     * 从 createPanel() 抽出的持久化 / 视口钳制子系统（7 个函数、约 330 行）。
+     * ctx 只暴露能力，不捕获 createPanel 的局部变量：
+     *   panel / overlay       DOM 宿主
+     *   opts / id             createPanel 原始配置与已解析的 DOM id（storageKey 兜底）
+     *   isDisposed()          面板是否已 destroy —— flush 的关门条件
+     *   accordion()           accordion 注册表；**必须延迟取**，本 factory 创建在它之前
+     *   tabs() / activeDom()  标签状态；同上，运行时才读
+     *   keyMap()              原始 key -> domKey（**必须 getter**：创建时还未 new Map）
+     *   setTab / setTabByDom  恢复标签的两条入口（函数声明已提升，可直接传值）
+     *   tabsNav()             顶部标签容器（可能为 null）
+     *   syncTabsIndicator()   指示条同步
+     *   isSuppressed()        版本更新提示期间暂停尺寸落盘
+     *   warn                  日志
+     *
+     * 生命周期：bootstrap()（读存储 + 装 ResizeObserver）→ onOpen()/onClose()
+     * 每次开合绑定/解绑 resize → cleanup()（**先 flush 再收尾**）→ 调用方置 disposed。
+     * 顺序不能反：先关门会让最后一次状态被 isDisposed 拦掉。
+     */
+    function createPersistence(ctx) {
+        var panel = ctx.panel;
+        var overlay = ctx.overlay;
+        var opts = ctx.opts || {};
+        var id = ctx.id;
 
         /* 持久化配置解析 (Issue #5) */
         var persistConfig = null;
         if (opts.persist === true) {
             persistConfig = { size: true, tab: true, accordion: true, storage: defaultStorageAdapter };
         } else if (opts.persist && typeof opts.persist === 'object') {
+            /* v2.9.0（GH-#18 B3）：size 三态 —— true 全量 / false 关闭 / 'width-only' 只记宽。
+               非法字符串按「全开」处理并告警，避免下游手滑写成 'widthOnly' 就静默丢尺寸。 */
+            var sizeOpt = opts.persist.size;
+            if (typeof sizeOpt === 'string' && sizeOpt !== 'width-only') {
+                ctx.warn('createPanel(): persist.size 只接受 true / false / "width-only"，已按 true 处理');
+                sizeOpt = true;
+            }
             persistConfig = {
-                size: opts.persist.size !== false,
+                size: (sizeOpt === 'width-only') ? 'width-only' : (sizeOpt !== false),
                 tab: opts.persist.tab !== false,
                 accordion: opts.persist.accordion !== false,
                 storage: (opts.persist.storage && typeof opts.persist.storage.get === 'function' && typeof opts.persist.storage.set === 'function')
@@ -1459,7 +2119,7 @@
                     : defaultStorageAdapter,
             };
         } else if (opts.persist) {
-            warn('createPanel(): 无效 persist 配置，已忽略');
+            ctx.warn('createPanel(): 无效 persist 配置，已忽略');
         }
         var storageKey = 'nvui_state_' + sanitizeIdPart(opts.id || id, 'nvui-panel');
         var storage = persistConfig ? persistConfig.storage : null;
@@ -1468,78 +2128,736 @@
         var isInitialized = false;
         var hasSaved = false;
         var persistTimer = null;
-        var accList = [];
         var resizeRaf = null;
         var resizeObserver = null;
-        var accBindings = [];
-        var disposed = false;
-        var autoKeyWarned = false;
+        /* setLayoutState() 导入的状态：下一次 flush 按它原样写，不用 DOM 反解覆盖 */
+        var pendingState = null;
 
-        /* NEW-36：显式设置 closing="" 与 role="presentation"，杜绝 SillyTavern fixToastrForDialogs 劫持注入 */
-        var dialogTitleStr = (typeof opts.title === 'symbol') ? '面板' : (opts.title || '面板');
-        var dialog = el('dialog', 'nvui-tl', {
-            id: id + '-layer',
-            closing: '',
-            role: 'presentation',
-            'aria-label': dialogTitleStr + ' 浮层',
-            'data-nvui-version': VERSION,
-            'data-nvui-glass-mode': glassMode,
-        });
-        stampVersion(dialog);
-        var overlay = el('div', 'nvui-overlay is-panel', { id: id + '-overlay', hidden: '' });
-        var panel = el('div', 'nvui-panel', { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': id + '-title' });
-        effectiveGlassMode = applyPanelGlassMode(dialog, glassMode);
-
-        /* force 模式需要跟随系统「减少透明度 / 强制颜色」动态让位；auto/solid 也同步一次。 */
-        function refreshPanelGlassMode() {
-            effectiveGlassMode = applyPanelGlassMode(dialog, glassMode);
-        }
-        if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-            var glassMqs = [
-                window.matchMedia('(prefers-reduced-transparency: reduce)'),
-                window.matchMedia('(forced-colors: active)'),
-            ];
-            var onGlassPrefChange = function () { refreshPanelGlassMode(); };
-            glassMqs.forEach(function (mq) {
-                if (mq && typeof mq.addEventListener === 'function') mq.addEventListener('change', onGlassPrefChange);
-            });
-            glassMediaCleanup = function () {
-                glassMqs.forEach(function (mq) {
-                    if (mq && typeof mq.removeEventListener === 'function') mq.removeEventListener('change', onGlassPrefChange);
-                });
-            };
+        /* 尺寸持久化的「维度门禁」（v2.9.0 / B3）：width-only 时高度一律不读不写 */
+        function sizeMode() {
+            if (!persistConfig || !persistConfig.size) return 'off';
+            return persistConfig.size === 'width-only' ? 'width-only' : 'full';
         }
 
-        /* 初始自定义宽度（opts.width，默认交由 CSS / token 720px） */
-        if (typeof opts.width === 'number' && !isNaN(opts.width)) {
-            var initClamp = clampPanelLayout({ width: opts.width }, null, opts);
-            if (!initClamp.isMobile && initClamp.styleWidth) {
-                panel.style.width = initClamp.styleWidth;
+        function anyPersistEnabled() {
+            return !!(persistConfig && (persistConfig.size || persistConfig.tab || persistConfig.accordion));
+        }
+
+        function schedulePersistSave() {
+            if (!persistConfig || isRestoring || ctx.isDisposed() || !anyPersistEnabled()) return;
+            if (persistTimer) clearTimeout(persistTimer);
+            persistTimer = setTimeout(function () {
+                persistTimer = null;
+                flushPersistSave();
+            }, PERSIST_DEBOUNCE_MS);
+        }
+
+        /* 从 DOM 反解当前布局快照。collectState() 同时服务 flush 与 getLayoutState()：
+           导出布局不该先把东西写进存储。persistConfig 为空（未开持久化）时按「全维度」采集，
+           只读快照仍然有意义 —— 下游可据此迁到自己的存储。 */
+        function collectState() {
+            var sizeOn = !persistConfig || !!persistConfig.size;
+            var tabOn = !persistConfig || !!persistConfig.tab;
+            var accOn = !persistConfig || !!persistConfig.accordion;
+            var defaultW = (opts && typeof opts.width === 'number' && !isNaN(opts.width)) ? opts.width : 720;
+                var currentW = defaultW;
+                var currentH = null;
+                var isMax = panel.classList.contains('is-maximized');
+                var vp = getViewport();
+                var isMobile = vp.isMobile;
+
+                if (isMobile && loadedState && loadedState.size) {
+                    currentW = loadedState.size.w;
+                    currentH = loadedState.size.h;
+                    isMax = loadedState.size.mode === 'maximized';
+                } else {
+                    /* v3.0.0：目标尺寸先读 CSS 变量，其次才是兼容 v2.x 的内联 px */
+                    var vw = readPanelSize(panel, 'width');
+                    if (vw !== null) {
+                        currentW = vw;
+                    } else if (panel.offsetWidth > 0) {
+                        currentW = panel.offsetWidth;
+                    } else if (loadedState && loadedState.size && typeof loadedState.size.w === 'number') {
+                        currentW = loadedState.size.w;
+                    }
+
+                    var vh = readPanelSize(panel, 'height');
+                    if (vh !== null) {
+                        currentH = vh;
+                    } else if (panel.offsetHeight > 0 && !isMobile) {
+                        currentH = panel.offsetHeight;
+                    } else if (loadedState && loadedState.size && typeof loadedState.size.h === 'number') {
+                        currentH = loadedState.size.h;
+                    }
+                }
+
+                var currentTabKey = null;
+                var tabList = ctx.tabs();
+                var currentDom = ctx.activeDom();
+                if (tabList.length) {
+                    for (var i = 0; i < tabList.length; i++) {
+                        if (tabList[i].domKey === currentDom) {
+                            currentTabKey = tabList[i].key;
+                            break;
+                        }
+                    }
+                }
+
+                /* 原始键可能是 "__proto__" / "constructor" 等，必须用无原型对象承接，
+                   否则普通对象赋值会走原型 setter 而不是写入持久键。 */
+                var registry = ctx.accordion();
+                var currentAccState = Object.create(null);
+                for (var a = 0; a < registry.list.length; a++) {
+                    var item = registry.list[a];
+                    /* 已脱离本面板的旧节点不参与保存；否则重渲染后旧状态会反写新节点。 */
+                    if (!registry.isLive(item)) continue;
+                    currentAccState[item.id] = item.node.classList.contains('is-open');
+                }
+                if (loadedState && loadedState.accordion) {
+                    var savedAccKeys = Object.keys(loadedState.accordion);
+                    for (var ki = 0; ki < savedAccKeys.length; ki++) {
+                        var k = savedAccKeys[ki];
+                        if (currentAccState[k] === undefined && Object.prototype.hasOwnProperty.call(loadedState.accordion, k)) {
+                            currentAccState[k] = loadedState.accordion[k];
+                        }
+                    }
+                }
+
+                var widthOnly = sizeMode() === 'width-only';
+                var sizeModeOut = widthOnly ? 'width-only' : (isMax ? 'maximized' : 'normal');
+                return {
+                    version: 2,
+                    timestamp: Date.now(),
+                    /* Issue #16：persist.size:false 时不得把历史 size 原样回存，
+                       否则旧像素高度永远清不掉，每次打开都会被 applyClamping() 写回。
+                       B3：width-only 同理 —— h 恒为 null，最大化本质是二维状态，不记。 */
+                    size: sizeOn ? {
+                        w: currentW,
+                        h: widthOnly ? null : currentH,
+                        mode: sizeModeOut,
+                    } : (loadedState ? loadedState.size : null),
+                    tab: tabOn ? currentTabKey : (loadedState ? loadedState.tab : null),
+                    accordion: accOn ? currentAccState : (loadedState ? loadedState.accordion : null),
+                };
+        }
+
+        function flushPersistSave(force) {
+            if (!persistConfig || ctx.isDisposed() || !anyPersistEnabled()) {
+                return;
+            }
+            var hadTimer = !!persistTimer;
+            if (persistTimer) {
+                clearTimeout(persistTimer);
+                persistTimer = null;
+            }
+            try {
+                /* setLayoutState() 导入的状态优先：它表达的是「下次打开复原成什么样」，
+                   可能故意与当前视图不同，不能被 DOM 反解覆盖。写完即弃。 */
+                var toSave = pendingState || collectState();
+                pendingState = null;
+
+                if (!hadTimer && hasSaved && !force && isStateEqual(toSave, loadedState)) {
+                    return;
+                }
+
+                loadedState = toSave;
+                hasSaved = true;
+                var saveResult = storage.set(storageKey, toSave);
+                if (saveResult && typeof saveResult.catch === 'function') {
+                    saveResult.catch(function (err) {
+                        ctx.warn('flushPersistSave(): 异步保存状态失败', err);
+                    });
+                }
+                debug('flushPersistSave(): 已保存面板状态 key=' + storageKey);
+            } catch (e) {
+                ctx.warn('flushPersistSave(): 保存布局状态失败', e);
             }
         }
 
-        /* 手机拖拽把手（纯视觉） */
-        panel.appendChild(el('div', 'nvui-sheet-handle', { 'aria-hidden': 'true' }));
+        function applyLoadedState(saved) {
+            if (!saved || typeof saved !== 'object') {
+                isInitialized = true;
+                return;
+            }
+            /* v3.0.0：存档可能是 v1（v2.9.0 及更早写下的）。统一迁移到 v2 再读，
+               写回时自然落成 v2 —— 下游不需要为迁移做任何事。 */
+            saved = migrateStateV1toV2(saved) || saved;
+            isRestoring = true;
+            try {
+                /* Issue #16：persist.size:false 时，「不恢复尺寸」还不够 ——
+                   旧存档里的 size 会被 applyClamping() 读到并写回内联 px。这里在恢复前
+                   先把 size 摘成 null，让本面板的 loadedState 从此刻起就是「无尺寸」语义；
+                   下一次 flushPersistSave() 会顺带把历史遗留值真正清掉。 */
+                if (persistConfig && persistConfig.size === false && saved.size) {
+                    var clearedState = {};
+                    var stateKeys = Object.keys(saved);
+                    for (var sk = 0; sk < stateKeys.length; sk++) {
+                        if (stateKeys[sk] !== 'size') clearedState[stateKeys[sk]] = saved[stateKeys[sk]];
+                    }
+                    clearedState.size = null;
+                    loadedState = clearedState;
+                    saved = clearedState;
+                    debug('applyLoadedState(): persist.size:false，已忽略并清除历史 size 存档');
+                }
 
-        /* 标题栏 */
-        var header = el('div', 'nvui-panel-header');
-        var title = el('b', 'nvui-panel-title', { id: id + '-title', text: opts.title || '面板' });
-        if (opts.version) title.appendChild(el('span', 'nvui-badge', { text: opts.version }));
+                // 1. 恢复尺寸（width-only 只回写宽，高度留给下游 CSS）
+                if (persistConfig && persistConfig.size && saved.size) {
+                    var widthOnly = persistConfig.size === 'width-only';
+                    var maximized = !widthOnly && saved.size.mode === 'maximized';
+                    panel.classList.toggle('is-maximized', maximized);
+                    var clamped = clampPanelLayout({ width: saved.size.w, height: saved.size.h }, saved.position, opts);
+                    if (clamped.isMobile) {
+                        clearPanelSize(panel);
+                    } else if (maximized) {
+                        writePanelSize(panel, 'calc(100vw - 32px)', 'calc(100vh - 32px)');
+                    } else {
+                        writePanelSize(panel, clamped.styleWidth || null,
+                            (!widthOnly && clamped.styleHeight) ? clamped.styleHeight : null);
+                    }
+                }
 
-        /* 版本更新提示胶囊与动态点亮接口 (Issue #6) */
+                // 2. 恢复 Tab（支持数值 0 及失效/删除 key 优雅回退）
+                if (persistConfig && persistConfig.tab && saved.tab !== undefined && saved.tab !== null) {
+                    var rawSavedKey = String(saved.tab);
+                    var tabList = ctx.tabs();
+                    var hasTabKey = ctx.keyMap().has(rawSavedKey);
+                    if (!hasTabKey) {
+                        for (var tIdx = 0; tIdx < tabList.length; tIdx++) {
+                            if (tabList[tIdx].domKey === rawSavedKey) {
+                                hasTabKey = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hasTabKey) {
+                        ctx.setTab(saved.tab);
+                    } else if (tabList.length) {
+                        ctx.warn('applyLoadedState(): 存储中的标签 key "' + rawSavedKey + '" 不存在或已失效，已回退到首个可用标签');
+                        ctx.setTabByDom(tabList[0].domKey);
+                    }
+                }
+
+                // 3. 恢复 Accordion
+                if (persistConfig && persistConfig.accordion && saved.accordion) {
+                    var registry = ctx.accordion();
+                    for (var a = 0; a < registry.list.length; a++) {
+                        var item = registry.list[a];
+                        if (Object.prototype.hasOwnProperty.call(saved.accordion, item.id)
+                            && typeof saved.accordion[item.id] === 'boolean') {
+                            item.node.setOpen(saved.accordion[item.id]);
+                        }
+                    }
+                }
+            } finally {
+                isRestoring = false;
+                isInitialized = true;
+            }
+        }
+
+        function applyClamping() {
+            if (!isDomAvailable()) return;
+            var vp = getViewport();
+            if (vp.isMobile) {
+                clearPanelSize(panel);
+                return;
+            }
+            if (panel.classList.contains('is-maximized')) {
+                writePanelSize(panel, 'calc(100vw - 32px)', 'calc(100vh - 32px)');
+                return;
+            }
+
+            /* Issue #16：persist.size:false 表示本面板**完全不参与**尺寸持久化。
+               此时存档里的 size 一律不可读 —— 否则历史 px 高度会被钳回，覆盖下游 CSS
+               （如 `height: var(--nvui-panel-max-h)` / 94vh）。
+               注意只拦「存档尺寸」：面板自身的目标尺寸（用户拖拽 / opts.width / 最大化）
+               仍然照常参与钳制，clamp 的视口安全语义不变。 */
+            /* B3：宽/高分别判定 —— 'width-only' 只读存档宽度，高度一律交给下游 CSS。 */
+            var mode = sizeMode();
+            var useSavedW = mode !== 'off';
+            var useSavedH = mode === 'full';
+
+            var targetW = readPanelSize(panel, 'width');
+            if (targetW === null) {
+                if (useSavedW && loadedState && loadedState.size && typeof loadedState.size.w === 'number') {
+                    targetW = loadedState.size.w;
+                } else if (typeof opts.width === 'number' && !isNaN(opts.width)) {
+                    targetW = opts.width;
+                }
+            }
+
+            var targetH = readPanelSize(panel, 'height');
+            if (targetH === null && useSavedH && loadedState && loadedState.size && typeof loadedState.size.h === 'number') {
+                targetH = loadedState.size.h;
+            }
+
+            if (targetW !== null || targetH !== null) {
+                var clamped = clampPanelLayout({ width: targetW, height: targetH }, null, opts);
+                writePanelSize(panel, clamped.styleWidth || null, clamped.styleHeight || null);
+                return;
+            }
+            /* 目标两个维度都读不到 px，但身上还挂着 calc（多半是「最大化 → 还原」）：
+               留着这条 calc 会让面板一直保持最大化宽度。清掉，把主权交回 CSS 默认值。 */
+            if (panel.style.getPropertyValue(SIZE_VAR_W) || panel.style.getPropertyValue(SIZE_VAR_H)
+                || panel.style.width || panel.style.height) {
+                clearPanelSize(panel);
+            }
+        }
+
+        var onWindowResize = function () {
+            if (overlay.hidden || overlay.classList.contains('is-closing')) return;
+            if (resizeRaf) cancelAnimationFrame(resizeRaf);
+            resizeRaf = requestAnimationFrame(function () {
+                resizeRaf = null;
+                applyClamping();
+                var nav = ctx.tabsNav();
+                if (nav) ctx.syncTabsIndicator(nav, false);
+            });
+        };
+
+        function bindWindowResize() {
+            if (!persistConfig) return;
+            applyClamping();
+            on(window, 'resize', onWindowResize);
+        }
+
+        function unbindWindowResize() {
+            try { off(window, 'resize', onWindowResize); } catch (e) {}
+            if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = null; }
+        }
+
+        function cleanup() {
+            if (persistConfig) {
+                unbindWindowResize();
+                /* 先冲刷最后一次状态，再让调用方置 disposed —— 顺序不能反 */
+                flushPersistSave();
+                if (resizeObserver) {
+                    try { resizeObserver.disconnect(); } catch (e) {}
+                    resizeObserver = null;
+                }
+            }
+        }
+
+        /* 导出当前布局（v2.9.0 / GH-#18 B1）。刻意不带 timestamp：
+           布局态是「宽高 + 标签 + 折叠」，时间戳属于存储记录，带上就破坏了
+           `get → set → get` 的深相等。 */
+        function getLayoutState() {
+            var snapshot = cloneLayoutState(pendingState || collectState());
+            /* 时间戳是存储记录元数据，不属于布局本身：留着会让两次 get 天然不等 */
+            if (snapshot) delete snapshot.timestamp;
+            return snapshot;
+        }
+
+        /* 导入布局（v2.9.0 / GH-#18 B1）。
+         * 只写内存 + 调度一次落盘，**不**调用 applyLoadedState —— 导入是数据操作，
+         * 不该让面板当场跳尺寸、换标签。真正生效时机是下一次 open()。
+         * 关掉的维度一律写 null：否则 `persist: { size: false }` 的面板一旦被导入，
+         * #16 的「尺寸隔离」就被绕过了。 */
+        function setLayoutState(state, options) {
+            var silent = !!(options && options.silent);
+            if (!persistConfig || !anyPersistEnabled()) {
+                ctx.warn('setLayoutState(): 本面板未启用持久化，已忽略');
+                return null;
+            }
+            if (!state || typeof state !== 'object') {
+                ctx.warn('setLayoutState(): 需要对象参数，已忽略');
+                return null;
+            }
+            var base = collectState();
+            var has = function (k) { return Object.prototype.hasOwnProperty.call(state, k); };
+            /* v3.0.0：接受 v1 与 v2 两种形态 —— 下游可能把 v2.9 时代导出的东西再导回来 */
+            var incoming = migrateStateV1toV2(state) || state;
+            var next = {
+                version: 2,
+                timestamp: Date.now(),
+                /* 未提供的键落回当前 DOM 事实；显式传 null 视为「清空该项」 */
+                size: has('size') ? incoming.size : base.size,
+                tab: has('tab') ? incoming.tab : base.tab,
+                accordion: has('accordion') ? incoming.accordion : base.accordion,
+            };
+            var normalized = cloneLayoutState(next);
+            if (!persistConfig.size) {
+                normalized.size = null;
+            } else if (persistConfig.size === 'width-only' && normalized.size) {
+                normalized.size.h = null;
+                normalized.size.mode = 'width-only';
+            }
+            if (!persistConfig.tab) normalized.tab = loadedState ? loadedState.tab : null;
+            if (!persistConfig.accordion) normalized.accordion = loadedState ? loadedState.accordion : null;
+
+            loadedState = normalized;
+            if (silent) {
+                /* 只动内存：下一次由真实交互触发的落盘仍以 DOM 为准 */
+                debug('setLayoutState(): silent，仅更新内存态');
+                return cloneLayoutState(normalized);
+            }
+            pendingState = normalized;
+            schedulePersistSave();
+            debug('setLayoutState(): 已导入布局并调度落盘');
+            return cloneLayoutState(normalized);
+        }
+
+        function panelClearLayoutState() {
+            if (persistTimer) {
+                clearTimeout(persistTimer);
+                persistTimer = null;
+            }
+            /* 导入中的状态一并作废，否则清空后的第一次 flush 又把它写回去 */
+            pendingState = null;
+            clearLayoutState(opts.id || id, storage);
+            loadedState = null;
+            hasSaved = false;
+            clearPanelSize(panel);
+            panel.classList.remove('is-maximized');
+            var tabList = ctx.tabs();
+            if (tabList.length) {
+                ctx.setTabByDom(tabList[0].domKey);
+            }
+            var registry = ctx.accordion();
+            for (var a = 0; a < registry.list.length; a++) {
+                if (registry.isLive(registry.list[a])) registry.list[a].node.setOpen(false);
+            }
+            var nav = ctx.tabsNav();
+            if (nav) ctx.syncTabsIndicator(nav, false);
+        }
+
+        /* 读存储 + 装 ResizeObserver：createPanel 构建完 DOM 后调用一次 */
+        function bootstrap() {
+            if (!persistConfig) return;
+            try {
+                var raw = storage.get(storageKey);
+                if (raw && typeof raw.then === 'function') {
+                    raw.then(function (val) {
+                        loadedState = val;
+                        applyLoadedState(loadedState);
+                    }).catch(function (err) {
+                        ctx.warn('createPanel(): 异步读取存储失败', err);
+                        isInitialized = true;
+                    });
+                } else {
+                    loadedState = raw;
+                    applyLoadedState(loadedState);
+                }
+            } catch (err) {
+                ctx.warn('createPanel(): 读取存储异常', err);
+                isInitialized = true;
+            }
+
+            var lastObservedW = null;
+            var lastObservedH = null;
+
+            if (persistConfig.size && typeof ResizeObserver !== 'undefined' && isDomAvailable()) {
+                try {
+                    resizeObserver = new ResizeObserver(function () {
+                        if (isRestoring || !isInitialized) return;
+                        if (overlay.hidden || overlay.classList.contains('is-closing')) return;
+                        var vp = getViewport();
+                        if (vp.isMobile) return;
+                        var curW = Math.round(panel.offsetWidth);
+                        var curH = Math.round(panel.offsetHeight);
+                        if (lastObservedW === null) {
+                            lastObservedW = curW;
+                            lastObservedH = curH;
+                            return;
+                        }
+                        if (ctx.isSuppressed()) {
+                            lastObservedW = curW;
+                            lastObservedH = curH;
+                            return;
+                        }
+                        if (curW === lastObservedW && curH === lastObservedH) return;
+                        lastObservedW = curW;
+                        lastObservedH = curH;
+                        schedulePersistSave();
+                    });
+                    resizeObserver.observe(panel);
+                } catch (e) {
+                    ctx.warn('createPanel(): ResizeObserver 注册失败', e);
+                }
+            }
+        }
+
+        return {
+            /* accordion 子系统读的是配置对象本身，保持原契约 */
+            config: function () { return persistConfig; },
+            sizeEnabled: function () { return !!(persistConfig && persistConfig.size); },
+            sizeMode: sizeMode,
+            tabEnabled: function () { return !!(persistConfig && persistConfig.tab); },
+            accordionEnabled: function () { return !!(persistConfig && persistConfig.accordion); },
+            loaded: function () { return loadedState; },
+            isRestoring: function () { return isRestoring; },
+            schedule: schedulePersistSave,
+            scheduleIfSize: function () {
+                if (persistConfig && persistConfig.size) schedulePersistSave();
+            },
+            flush: flushPersistSave,
+            applyClamping: applyClamping,
+            bootstrap: bootstrap,
+            onOpen: bindWindowResize,
+            onClose: function () {
+                unbindWindowResize();
+                flushPersistSave();
+            },
+            cleanup: cleanup,
+            clearLayout: panelClearLayoutState,
+            getLayout: getLayoutState,
+            setLayout: setLayoutState,
+        };
+    }
+
+    /* ---------------------- 焦点链（G-01 第三步） ---------------------- */
+    /*
+     * 从 createPanel() 抽出的四条焦点路径：初始焦点 / 关闭后归还 / 末级兜底 /
+     * 面板内首个可聚焦节点。它们共同构成 aria-modal 的行为契约 ——
+     * 任何一条断了，键盘焦点就会掉到 BODY，读屏却仍按模态处理。
+     *
+     * ctx 全部是 getter：factory 在 closeBtn / panes 初始化之前创建，
+     * 且 activeDom 会随切 tab 变化，传值必然拿到旧值或 undefined。
+     */
+    function createFocusChain(ctx) {
+        var panel = ctx.panel;
+        var id = ctx.id;
+
+        function firstTrapFocusable(scope) {
+            if (!scope || typeof scope.querySelectorAll !== 'function') return null;
+            var list = scope.querySelectorAll(PANEL_FOCUSABLE);
+            for (var i = 0; i < list.length; i++) {
+                if (isTrapFocusable(list[i])) return list[i];
+            }
+            return null;
+        }
+
+        /**
+         * 打开面板后的初始焦点（Issue #13）。
+         * 只在**当前激活 pane** 里选目标：持久化恢复到非首 tab 时，
+         * 不能在整块 panel 里找 .is-primary —— 那会命中隐藏 pane，
+         * focus() 静默失败后焦点停在 Kit 载体上。
+         * 回退链：当前 pane 的 primary → 当前 pane 首个可见控件 →
+         * 当前 tab 按钮 → panel 内其它 primary → 关闭按钮 → 面板容器。
+         */
+        function focusBody() {
+            requestAnimationFrame(function () {
+                var activeDom = ctx.activeDom();
+                var pane = activeDom ? ctx.panes().get(activeDom) : null;
+                var target = null;
+                if (pane) {
+                    var primary = q('.nvui-btn.is-primary', pane);
+                    if (primary && isTrapFocusable(primary)) target = primary;
+                    if (!target) target = firstTrapFocusable(pane);
+                }
+                if (!target && activeDom) {
+                    var tabBtn = document.getElementById(id + '-tab-' + activeDom);
+                    if (tabBtn && isTrapFocusable(tabBtn)) target = tabBtn;
+                }
+                if (!target) {
+                    var anyPrimary = q('.nvui-btn.is-primary', panel);
+                    if (anyPrimary && isTrapFocusable(anyPrimary)) target = anyPrimary;
+                }
+                var closeBtn = ctx.closeBtn();
+                if (!target && closeBtn && isTrapFocusable(closeBtn)) target = closeBtn;
+                if (target && typeof target.focus === 'function') {
+                    target.focus();
+                    if (document.activeElement === target) return;
+                }
+                /* 末级兜底：面板容器本身，确保焦点不留在 Kit 载体 / BODY */
+                if (!panel.hasAttribute('tabindex')) panel.setAttribute('tabindex', '-1');
+                if (typeof panel.focus === 'function' && isFocusable(panel)) panel.focus();
+            });
+        }
+
+        /**
+         * 焦点归还：优先还给触发元素。
+         * 但触发元素可能已经不可聚焦了 —— 典型场景是 SillyTavern 的 wand 扩展菜单：
+         * 点击菜单项后菜单会自动收起，触发按钮变成不可见，focus() 静默失败，
+         * 焦点就掉到了 body，键盘用户彻底失去位置。
+         * 所以这里做三级兜底：触发元素 -> 备用元素(focusFallback) -> 面板容器。
+         */
+        function restoreFocus() {
+            var opener = ctx.opener();
+            if (opener && typeof opener.focus === 'function' && isFocusable(opener)) {
+                opener.focus();
+                if (document.activeElement === opener) return;
+            }
+            var fb = ctx.focusFallback();
+            var target = null;
+            if (typeof fb === 'string') {
+                target = resolveFocusFallback(fb);
+            } else if (fb && typeof fb.focus === 'function') {
+                target = fb;
+            }
+            if (target && isFocusable(target)) {
+                target.focus();
+                if (document.activeElement === target) return;
+            }
+            /* 第三级：面板容器。
+               注意此时 overlay 已被 hidden / dialog 已 close，
+               面板容器不在渲染树里，focus() 会静默失败 —— 焦点就会掉到 BODY。
+               所以这里先做可见性判定，失败则继续降级。 */
+            if (typeof panel.focus === 'function' && isFocusable(panel)) {
+                if (!panel.hasAttribute('tabindex')) panel.setAttribute('tabindex', '-1');
+                panel.focus();
+                if (document.activeElement === panel) return;
+            }
+            /* 第四级（NEW-03 补强）：焦点归还链全部落空时，
+               绝不能让焦点掉到 BODY —— 键盘用户会彻底失去位置。
+               这里退到宿主文档里第一个「可见且可聚焦」的元素上。 */
+            focusFirstVisible();
+        }
+
+        /**
+         * 把焦点交给宿主页面里第一个可见可聚焦的元素（末级兜底）。
+         * 若宿主页面一个都没有，则保持现状（焦点留在 BODY）并告警。
+         */
+        function focusFirstVisible() {
+            var list = document.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])');
+            for (var i = 0; i < list.length; i++) {
+                var cand = list[i];
+                if (!cand || !isFocusable(cand)) continue;
+                try { cand.focus(); } catch (err) { continue; }
+                if (document.activeElement === cand) return;
+            }
+            warn('restoreFocus(): 所有焦点归还兜底均不可用，焦点可能停留在 body');
+        }
+
+        return {
+            focusBody: focusBody,
+            restoreFocus: restoreFocus,
+        };
+    }
+
+
+    /**
+     * 标签切换子系统（G-01 第四步）。
+     *
+     * 从 createPanel 抽出 setTabByDom / setTab，并让这里成为 activeDom 的
+     * **唯一持有者**：面板侧读 getActiveDom()，切换只走 switchTo()，避免
+     * 「一份状态、两处可写」的老问题。
+     *
+     * ctx 里 tabsNav / bottomNav / tabs / keyMap / panes 全部是 getter：
+     * factory 创建时 DOM 与集合尚未构建（var 提升后是 undefined），传值会
+     * 永久拿到 undefined —— 与 createPersistence 同一个坑。
+     */
+    function createTabController(ctx) {
+        var id = ctx.id;
+        var persist = ctx.persist;
+        var warn = ctx.warn;
+        var syncIndicator = ctx.syncIndicator;
+        var activeDom = null;
+
+        var getTabs = ctx.tabs;
+        var getPanes = ctx.panes;
+
+        /* active 归一化：只接受确实存在于 tabs 的 key，否则回退到第一个（NEW-15） */
+        function resolveInitial(wantActive) {
+            var tabs = getTabs() || [];
+            if (!tabs.length) return null;
+            var want = (wantActive === null || wantActive === undefined) ? '' : String(wantActive);
+            var matched = null;
+            for (var i = 0; i < tabs.length; i++) {
+                if (tabs[i].key === want || tabs[i].domKey === want) { matched = tabs[i]; break; }
+            }
+            if (!matched) {
+                if (want) warn('createPanel(): active "' + want + '" 不存在，已回退到第一个标签');
+                matched = tabs[0];
+            }
+            return matched.domKey;
+        }
+
+        function switchTo(domKey) {
+            var panes = getPanes();
+            if (!panes.get(domKey)) return;
+            var tabs = getTabs() || [];
+            var prevDom = activeDom;
+            activeDom = domKey;
+
+            var tabsNav = ctx.tabsNav();
+            if (tabsNav) {
+                Array.prototype.forEach.call(tabsNav.querySelectorAll('.nvui-tab'), function (tab) {
+                    var on_ = tab.id === id + '-tab-' + domKey;
+                    tab.classList.toggle('is-active', on_);
+                    tab.setAttribute('aria-selected', on_ ? 'true' : 'false');
+                    tab.setAttribute('tabindex', on_ ? '0' : '-1');
+                });
+                if (syncIndicator) syncIndicator(tabsNav, true);
+            }
+
+            var bottomNav = ctx.bottomNav();
+            if (bottomNav) {
+                Array.prototype.forEach.call(bottomNav.querySelectorAll('.nvui-bottom-nav-item'), function (item, index) {
+                    var on_ = tabs[index] && tabs[index].domKey === domKey;
+                    item.classList.toggle('is-active', on_);
+                    if (on_) item.setAttribute('aria-current', 'page');
+                    else item.removeAttribute('aria-current');
+                });
+            }
+
+            /* 只切换「旧 pane → 新 pane」两个元素（NEW-09）：
+               原实现每次全量遍历所有 pane 并逐个 classList.toggle，
+               tabs 数量 N 时切换成本 O(N) 且每个 pane 都触发样式失效。 */
+            var prevPane = panes.get(prevDom);
+            var nextPane = panes.get(domKey);
+            if (prevPane && prevPane !== nextPane) prevPane.classList.remove('is-active');
+            if (nextPane) nextPane.classList.add('is-active');
+
+            if (persist.tabEnabled() && !persist.isRestoring()) persist.schedule();
+        }
+
+        /**
+         * 按调用方给的原始 key 切换标签（对外契约不变）。
+         * 重复 key 取第一个（与 keyMap 一致），非法 key 静默忽略。
+         */
+        function setByKey(key) {
+            if (key === null || key === undefined) return;
+            var raw = String(key);
+            var tabs = getTabs() || [];
+            var domKey = ctx.keyMap().get(raw);
+            if (!domKey) {
+                /* 也允许直接传内部 domKey */
+                for (var i = 0; i < tabs.length; i++) {
+                    if (tabs[i].domKey === raw) { domKey = raw; break; }
+                }
+            }
+            if (!domKey) {
+                warn('setTab(): 未知标签 key "' + raw + '"，已忽略');
+                return;
+            }
+            switchTo(domKey);
+        }
+
+        return {
+            init: function (wantActive) { activeDom = resolveInitial(wantActive); return activeDom; },
+            getActiveDom: function () { return activeDom; },
+            switchTo: switchTo,
+            setByKey: setByKey,
+        };
+    }
+
+
+    /**
+     * 版本更新提示胶囊（Issue #6，G-01 第五步）。
+     *
+     * 从 createPanel 抽出 showUpdate 及它的三份状态：updatePill /
+     * currentUpdateConfig / isSuppressed。suppressed 标志的用途是告诉持久化
+     * 「这次 DOM 变动不是用户操作，别写盘」，所以必须与胶囊同生共死，
+     * 由本 factory 独占并对外暴露 isSuppressed()。
+     */
+    function createUpdatePillController(ctx) {
+        var title = ctx.title;
+        var warn = ctx.warn;
         var updatePill = null;
         var currentUpdateConfig = null;
-        var isSuppressedForUpdate = false;
+        var isSuppressed = false;
 
-        function showUpdate(updateConfig) {
-            isSuppressedForUpdate = true;
+        function clear() {
+            if (updatePill && updatePill.parentNode) updatePill.parentNode.removeChild(updatePill);
+            updatePill = null;
+            currentUpdateConfig = null;
+        }
+
+        function show(updateConfig) {
+            isSuppressed = true;
             try {
                 if (!updateConfig || updateConfig.hidden === true) {
-                    if (updatePill && updatePill.parentNode) {
-                        updatePill.parentNode.removeChild(updatePill);
-                    }
-                    updatePill = null;
-                    currentUpdateConfig = null;
+                    clear();
                     return null;
                 }
 
@@ -1606,14 +2924,422 @@
                 return updatePill;
             } finally {
                 setTimeout(function () {
-                    isSuppressedForUpdate = false;
+                    isSuppressed = false;
                 }, 100);
             }
         }
 
-        if (opts.update) {
-            showUpdate(opts.update);
+        return {
+            show: show,
+            clear: clear,
+            isSuppressed: function () { return isSuppressed; },
+        };
+    }
+
+    /**
+     * 节点写入器（G-01 第六步）：appendToPane / addNode。
+     *
+     * 回退链（NEW-15）与 accordion 自动接管都依赖运行时状态，故 tabs / keyMap /
+     * panes / activeDom / acc / isDisposed 全部以 getter 注入：factory 创建时
+     * panes 还是空 Map，acc 也可能尚未挂完。
+     */
+    /* ---------------------- 滚动边缘渐隐（v2.9.0，GH-#21 第 3 条） ---------------------- */
+    /*
+     * 面板 body 按 v2.1.1 的取舍隐藏了滚动条（scrollbar-width: none），内容超高时
+     * 界面上没有任何「还能往下滚」的提示。这里只做一件事：按滚动位置给 body 打
+     * data-nvui-fade="top|bottom|both"，渐隐本身全部交给 CSS（mask-image）。
+     *
+     * 刻意不做的事：不写内联样式（下游可用 --nvui-scroll-fade: 0px 关掉）、
+     * 不改 DOM 结构、不监听 window resize（body 尺寸变化由 ResizeObserver 覆盖）。
+     */
+    function createScrollFade(body) {
+        var raf = null;
+        var observer = null;
+        var disposed = false;
+
+        function compute() {
+            if (disposed) return;
+            var top = body.scrollTop > 1;
+            var bottom = body.scrollTop + body.clientHeight < body.scrollHeight - 1;
+            var mode = (top && bottom) ? 'both' : top ? 'top' : bottom ? 'bottom' : '';
+            if (mode) body.setAttribute('data-nvui-fade', mode);
+            else body.removeAttribute('data-nvui-fade');
         }
+
+        function schedule() {
+            if (disposed || raf) return;
+            raf = requestAnimationFrame(function () { raf = null; compute(); });
+        }
+
+        if (!body || !isDomAvailable()) {
+            return { sync: function () {}, dispose: function () {} };
+        }
+
+        on(body, 'scroll', schedule, { passive: true });
+        /* 面板打开（display 变化）、切 tab（隐藏/显示 pane）、追加内容都会改变
+           body 或 pane 的尺寸；只 observe body 抓不到「pane 变高但 body 不变」。 */
+        if (typeof ResizeObserver !== 'undefined') {
+            try {
+                observer = new ResizeObserver(schedule);
+                observer.observe(body);
+                for (var i = 0; i < body.children.length; i++) observer.observe(body.children[i]);
+            } catch (e) {
+                observer = null;
+            }
+        }
+        compute();
+
+        return {
+            sync: schedule,
+            dispose: function () {
+                disposed = true;
+                if (raf) { cancelAnimationFrame(raf); raf = null; }
+                try { off(body, 'scroll', schedule); } catch (e) {}
+                if (observer) { try { observer.disconnect(); } catch (e) {} observer = null; }
+            },
+        };
+    }
+
+    function createPaneWriter(ctx) {
+        var body = ctx.body;
+        var persist = ctx.persist;
+        var warn = ctx.warn;
+        var appendNode = ctx.appendNode;
+
+        function appendToPane(key, node) {
+            var panes = ctx.panes();
+            var tabs = ctx.tabs() || [];
+            var domKey = null;
+            if (key !== null && key !== undefined) {
+                var raw = String(key);
+                domKey = ctx.keyMap().get(raw) || null;
+                if (!domKey) {
+                    for (var i = 0; i < tabs.length; i++) {
+                        if (tabs[i].domKey === raw) { domKey = raw; break; }
+                    }
+                }
+                if (!domKey) {
+                    warn('addNode(): 未知标签 key "' + raw + '"，已回退到可见面板');
+                }
+            }
+            /* 回退链（NEW-15）：有效 key → 当前激活 pane → 第一个 pane → body。
+               报告原文建议「回退第一个 pane」，但首个 pane 往往处于未激活（不可见）状态，
+               内容落进去等于「看不见」；当前激活 pane 一定可见，
+               且同样满足报告的真正诉求 —— 绝不落到 body（body 不属于任何 tabpane，
+               内容会既不在导航语义下、也不在任何标签的可见区域内）。 */
+            var pane = null;
+            var activeDomNow = ctx.activeDom();
+            if (domKey && panes.get(domKey)) pane = panes.get(domKey);
+            else if (activeDomNow && panes.get(activeDomNow)) pane = panes.get(activeDomNow);
+            else if (tabs.length && panes.get(tabs[0].domKey)) pane = panes.get(tabs[0].domKey);
+            if (!pane) pane = body;
+            appendNode(pane, node);
+            return node;
+        }
+
+        function addNode(key, node) {
+            appendToPane(key, node);
+            var acc = ctx.acc();
+            if (!ctx.isDisposed() && persist.accordionEnabled()
+                && node && node.classList && node.classList.contains('nvui-acc')
+                && typeof node.setOpen === 'function' && !acc.findItem(node)) {
+                var accId = node.id ? String(node.id) : acc.uniqueId('acc-' + (acc.list.length + 1));
+                acc.track(node, accId, { bind: false });
+            }
+            return node;
+        }
+
+        return {
+            appendToPane: appendToPane,
+            addNode: addNode,
+        };
+    }
+
+    /**
+     * 玻璃模式控制器（G-01 第七步）。
+     *
+     * 收进四份状态（请求模式 / 生效模式 / 系统偏好 MQ / 清理句柄）与三个出口
+     * （setMode / getState / dispose），面板侧不再直接读写 effectiveGlassMode。
+     * 创建时机必须紧贴 dialog：applyPanelGlassMode() 要在挂载前先跑一次，
+     * 否则首帧会闪一帧实体背景再切到玻璃。
+     */
+    function createGlassController(ctx) {
+        var dialog = ctx.dialog;
+        var mode = normalizeGlassMode(ctx.mode);
+        var effective = applyPanelGlassMode(dialog, mode);
+        var mediaCleanup = null;
+
+        /* force 模式需要跟随系统「减少透明度 / 强制颜色」动态让位；auto/solid 也同步一次。 */
+        function refresh() {
+            effective = applyPanelGlassMode(dialog, mode);
+            return effective;
+        }
+
+        if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+            var glassMqs = [
+                window.matchMedia('(prefers-reduced-transparency: reduce)'),
+                window.matchMedia('(forced-colors: active)'),
+            ];
+            var onGlassPrefChange = function () { refresh(); };
+            glassMqs.forEach(function (mq) {
+                if (mq && typeof mq.addEventListener === 'function') on(mq, 'change', onGlassPrefChange);
+            });
+            mediaCleanup = function () {
+                glassMqs.forEach(function (mq) {
+                    if (mq && typeof mq.removeEventListener === 'function') off(mq, 'change', onGlassPrefChange);
+                });
+            };
+        }
+
+        return {
+            setMode: function (next) {
+                mode = normalizeGlassMode(next);
+                return refresh();
+            },
+            getState: function () {
+                var reason = '';
+                if (mode === 'force' && effective !== 'force') {
+                    reason = !browserSupportsBackdrop() ? 'backdrop-unsupported' : 'preference-blocked';
+                } else if (effective === 'auto' && isDomAvailable() && document.body
+                    && document.body.classList.contains('no-blur')) {
+                    reason = 'host-no-blur';
+                }
+                return {
+                    mode: mode,
+                    effective: effective,
+                    fastUI: !!(isDomAvailable() && document.body && document.body.classList.contains('no-blur')),
+                    browserSupports: browserSupportsBackdrop(),
+                    preferenceBlocked: glassPreferenceBlocksForce(),
+                    reason: reason,
+                };
+            },
+            dispose: function () {
+                if (mediaCleanup) { mediaCleanup(); mediaCleanup = null; }
+            },
+        };
+    }
+
+    /* ---------------------- 调尺寸手柄（v2.9.0 / GH-#18 B4） ---------------------- */
+    /*
+     * 尺寸此前只有 setSize() / setMaximized() 两个程序入口：鼠标拖不了，键盘更够不着，
+     * 「记忆尺寸」对键盘用户等于不存在。opt-in 的 `resizable: true` 补一个右下角手柄：
+     *   - 指针：Pointer Events + setPointerCapture，鼠标 / 触屏 / 触控笔同一条路径；
+     *   - 键盘：方向键 ±8px、Shift ±32px、Home 复位（默认宽 + 高度自适应）；
+     *   - 语义：role="separator" + aria-orientation + aria-valuenow / aria-valuemin /
+     *     aria-valuemax / aria-valuetext；焦点环走 --nvui-focus-ring-*，不自写像素。
+     *
+     * 所有写入都是「先落内联 px，再交回 persist.applyClamping()」：
+     * 因此视口钳制、移动端清空内联尺寸、尺寸持久化（含 width-only）全部沿用原语义，
+     * 手柄自己不做任何边界计算，也不直接写存储。
+     */
+    function createResizeGrip(ctx) {
+        var panel = ctx.panel;
+        var persist = ctx.persist;
+        var isDisposed = ctx.isDisposed || function () { return false; };
+        var minW = 320;
+        var minH = 240;
+        var drag = null;
+
+        var defaultOpts = ctx.opts || {};
+        var grip = el('div', 'nvui-resize', {
+            'data-nvui-part': 'resize',
+            role: 'separator',
+            'aria-orientation': 'horizontal',
+            'aria-label': '调整面板尺寸（方向键调整，Shift 加速，Home 复位）',
+            tabindex: '0',
+            'aria-valuemin': String(minW),
+            title: '拖拽或方向键调整尺寸',
+        });
+        panel.classList.add('is-resizable');
+        panel.appendChild(grip);
+        function defaultWidth() {
+            return (typeof defaultOpts.width === 'number' && !isNaN(defaultOpts.width)) ? defaultOpts.width : 720;
+        }
+
+        function syncValue() {
+            if (isDisposed()) return;
+            var vp = getViewport();
+            var w = Math.round(panel.offsetWidth);
+            var h = Math.round(panel.offsetHeight);
+            /* 面板还没显示时 offsetWidth 为 0：与其写「0 × 0 像素」这种假信息，不如留空 */
+            if (!w) return;
+            grip.setAttribute('aria-valuemax', String(Math.max(minW, vp.vw - 32)));
+            if (w > 0) grip.setAttribute('aria-valuenow', String(w));
+            grip.setAttribute('aria-valuetext', w + ' × ' + h + ' 像素');
+        }
+
+        function write(w, h) {
+            if (isDisposed()) return;
+            /* 手柄不自己算边界，也不自己选载体：一律「落目标尺寸 → applyClamping()」，
+               钳制 / 移动端 / 持久化 / legacy 开关的语义才和 setSize() 完全一致。 */
+            writePanelSize(panel,
+                (typeof w === 'number' && isFinite(w)) ? w : null,
+                (typeof h === 'number' && isFinite(h)) ? h : null);
+            persist.applyClamping();
+            persist.scheduleIfSize();
+            syncValue();
+        }
+
+        function onKeyDown(event) {
+            if (event.altKey || event.ctrlKey || event.metaKey) return;
+            var step = event.shiftKey ? 32 : 8;
+            var w = panel.offsetWidth;
+            var h = panel.offsetHeight;
+            var handled = true;
+            if (event.key === 'ArrowLeft') write(w - step, h);
+            else if (event.key === 'ArrowRight') write(w + step, h);
+            else if (event.key === 'ArrowUp') write(w, h - step);
+            else if (event.key === 'ArrowDown') write(w, h + step);
+            else if (event.key === 'Home') write(defaultWidth(), null);
+            else handled = false;
+            if (!handled) return;
+            /* 阻止滚动 / 宿主快捷键，并让 Esc 之外的方向键留在手柄上 */
+            event.preventDefault();
+            event.stopPropagation();
+        }
+
+        function onPointerDown(event) {
+            if (isDisposed()) return;
+            if (typeof event.button === 'number' && event.button !== 0) return;
+            drag = { x: event.clientX, y: event.clientY, w: panel.offsetWidth, h: panel.offsetHeight };
+            try { grip.setPointerCapture(event.pointerId); } catch (e) {}
+            grip.classList.add('is-dragging');
+            event.preventDefault();
+        }
+
+        function onPointerMove(event) {
+            if (!drag) return;
+            write(drag.w + (event.clientX - drag.x), drag.h + (event.clientY - drag.y));
+        }
+
+        function endDrag(event) {
+            if (!drag) return;
+            drag = null;
+            try { grip.releasePointerCapture(event.pointerId); } catch (e) {}
+            grip.classList.remove('is-dragging');
+        }
+
+        on(grip, 'keydown', onKeyDown);
+        on(grip, 'pointerdown', onPointerDown);
+        on(grip, 'pointermove', onPointerMove);
+        on(grip, 'pointerup', endDrag);
+        on(grip, 'pointercancel', endDrag);
+        /* 面板创建时还在 dialog 里没显示，offsetWidth 是 0 —— 此刻算不出 aria 数值。
+           不挂 ResizeObserver（对刚创建、尚未进文档的节点不可靠，且常驻观察一个隐藏
+           面板是纯浪费）：改为「焦点到手 / 每次写入」两个时机同步。读屏软件也正是在
+           焦点落到手柄时才读 aria-valuenow，时机是对的。 */
+        on(grip, 'focus', syncValue);
+        on(grip, 'pointerdown', syncValue);
+
+        return {
+            el: grip,
+            sync: syncValue,
+            dispose: function () {
+                drag = null;
+                off(grip, 'keydown', onKeyDown);
+                off(grip, 'pointerdown', onPointerDown);
+                off(grip, 'pointermove', onPointerMove);
+                off(grip, 'pointerup', endDrag);
+                off(grip, 'pointercancel', endDrag);
+                off(grip, 'focus', syncValue);
+                off(grip, 'pointerdown', syncValue);
+            },
+        };
+    }
+
+    function createPanel(options) {
+        var opts = options || {};
+        /* 面板 id 会被派生出 -layer / -overlay / -title / -tab-* / -pane-* 等多个 DOM id，
+           所以它本身也必须是合法 id（不能含空格 / 引号 / < >）。 */
+        var id = uniqueId(sanitizeIdPart(opts.id || 'nvui-panel', 'nvui-panel'));
+        var opener = null;
+
+        /* 宿主若全局禁用了 backdrop-filter，先做实心回退，避免玻璃只剩半透明底色 */
+        syncGlassFallback();
+        /* 宿主若正处于模态弹窗（showModal），kit 载体应主动让位而非硬压 */
+        syncHostModalState();
+        /* 装一次监听：宿主模态动态开关时自动降级/还原 */
+        installHostModalWatcher();
+
+        /* 生命周期标志：持久化子系统与 accordion 注册表都要读它 */
+        var disposed = false, acc = null;
+        /* 持久化子系统（G-01 第二步）在 DOM 骨架建好后创建，见下 */
+        var persist = null;
+        /* 标签控制器（G-01 第四步）：activeDom 由它独占，本函数只读 getActiveDom() */
+        var tabCtl = null;
+        /* 更新胶囊控制器（G-01 第五步）：胶囊状态与 suppressed 标志同生共死 */
+        var updateCtl = null;
+
+        /* NEW-36：显式设置 closing="" 与 role="presentation"，杜绝 SillyTavern fixToastrForDialogs 劫持注入 */
+        var dialogTitleStr = (typeof opts.title === 'symbol') ? '面板' : (opts.title || '面板');
+        var dialog = el('dialog', 'nvui-tl', {
+            id: id + '-layer',
+            closing: '',
+            role: 'presentation',
+            'aria-label': dialogTitleStr + ' 浮层',
+            'data-nvui-version': VERSION,
+            'data-nvui-glass-mode': normalizeGlassMode(opts.glass),
+        });
+        stampVersion(dialog);
+        var overlay = el('div', 'nvui-overlay is-panel', { id: id + '-overlay', hidden: '' });
+        var panel = el('div', 'nvui-panel', { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': id + '-title' });
+        /* 持久化子系统（G-01 第二步）：7 个函数已抽到模块级 createPersistence。
+           依赖全部以 getter 形式注入 —— 此刻 tabs / keyMap / acc 尚未初始化，
+           直接传值会得到 undefined（这是本类重构最容易踩的坑）。 */
+        persist = createPersistence({
+            panel: panel,
+            overlay: overlay,
+            opts: opts,
+            id: id,
+            isDisposed: function () { return disposed; },
+            accordion: function () { return acc; },
+            tabs: function () { return tabs; },
+            /* tabCtl 在本行之后才创建，故走惰性闭包；bootstrap 时已就绪 */
+            activeDom: function () { return tabCtl ? tabCtl.getActiveDom() : null; },
+            keyMap: function () { return keyMap; },
+            setTab: function (key) { if (tabCtl) tabCtl.setByKey(key); },
+            setTabByDom: function (domKey) { if (tabCtl) tabCtl.switchTo(domKey); },
+            tabsNav: function () { return tabsNav; },
+            syncTabsIndicator: syncTabsIndicator,
+            isSuppressed: function () { return updateCtl ? updateCtl.isSuppressed() : false; },
+            warn: warn,
+        });
+
+        /* G-01：accordion 子系统以 ctx 注入，持久化能力由 createPersistence 提供 */
+        acc = createAccordionRegistry({
+            panel: panel,
+            persistConfig: persist.config,
+            loadedState: persist.loaded,
+            isRestoring: persist.isRestoring,
+            isDisposed: function () { return disposed; },
+            schedulePersistSave: persist.schedule,
+            restoreFocus: restoreFocusFromCollapsedAccordion,
+            sanitizeIdPart: sanitizeIdPart,
+            warn: warn,
+        });
+        /* 玻璃模式控制器（G-01 第七步）：模式状态、系统偏好监听与生效值计算都在 factory 内，
+           面板侧只保留 setMode / getState 两个出口（destroy 时 dispose）。 */
+        var glassCtl = createGlassController({ dialog: dialog, mode: opts.glass });
+        var resizeGrip = opts.resizable ? createResizeGrip({ panel: panel, persist: persist, opts: opts, isDisposed: function () { return disposed; } }) : null;
+        /* 初始自定义宽度（opts.width，默认交由 CSS / token 720px） */
+        if (typeof opts.width === 'number' && !isNaN(opts.width)) {
+            var initClamp = clampPanelLayout({ width: opts.width }, null, opts);
+            if (!initClamp.isMobile && initClamp.styleWidth) {
+                writePanelSize(panel, initClamp.styleWidth, null);
+            }
+        }
+
+        /* 手机拖拽把手（纯视觉） */
+        panel.appendChild(el('div', 'nvui-sheet-handle', { 'aria-hidden': 'true' }));
+
+        /* 标题栏 */
+        var header = el('div', 'nvui-panel-header');
+        var title = el('b', 'nvui-panel-title', { id: id + '-title', text: opts.title || '面板' });
+        if (opts.version) title.appendChild(el('span', 'nvui-badge', { text: opts.version }));
+
+        /* 版本更新提示胶囊（G-01 第五步）：状态与生命周期由 factory 独占 */
+        updateCtl = createUpdatePillController({ title: title, warn: warn });
+        if (opts.update) updateCtl.show(opts.update);
 
         /* 头部操作流区：严格保证 [自定义 actions...] -> [主题切换 themeToggle] -> [关闭 closeBtn] */
         var actions = el('span', 'nvui-panel-actions');
@@ -1710,39 +3436,41 @@
             tabs.push({ key: origKey, domKey: domKey, label: t.label, icon: t.icon });
         });
 
-        /* active 归一化：只接受确实存在于 tabs 的 key，否则回退到第一个（NEW-15） */
-        var activeDom = null;     /* 当前激活标签的内部 domKey */
-        if (tabs.length) {
-            var wantActive = (opts.active === null || opts.active === undefined) ? '' : String(opts.active);
-            var matched = null;
-            for (var ti = 0; ti < tabs.length; ti++) {
-                if (tabs[ti].key === wantActive || tabs[ti].domKey === wantActive) { matched = tabs[ti]; break; }
-            }
-            if (!matched) {
-                if (wantActive) warn('createPanel(): active "' + wantActive + '" 不存在，已回退到第一个标签');
-                matched = tabs[0];
-            }
-            activeDom = matched.domKey;
-        }
-        debug('createPanel(): id=' + id + '，标签数=' + tabs.length + '，激活=' + (activeDom || '(无)'));
+        /* 标签控制器（G-01 第四步）：activeDom 从此由它独占。
+           ctx 全部 getter —— 此处 tabsNav / bottomNav 还没建出来。 */
+        tabCtl = createTabController({
+            id: id,
+            persist: persist,
+            tabs: function () { return tabs; },
+            keyMap: function () { return keyMap; },
+            panes: function () { return panes; },
+            tabsNav: function () { return tabsNav; },
+            bottomNav: function () { return bottomNav; },
+            syncIndicator: syncTabsIndicator,
+            warn: warn,
+        });
+        tabCtl.init(opts.active);
+        /* 建 DOM 时用的初始值；运行期一律现读 tabCtl.getActiveDom() */
+        var activeNow = tabCtl.getActiveDom();
+        debug('createPanel(): id=' + id + '，标签数=' + tabs.length + '，激活=' + (activeNow || '(无)'));
 
         if (tabs.length) {
             tabsNav = el('nav', 'nvui-tabs', { role: 'tablist', 'aria-label': '面板分区' });
             tabsNav.appendChild(el('span', 'nvui-tabs-indicator', { 'aria-hidden': 'true' }));
             tabs.forEach(function (t) {
-                var tab = el('button', 'nvui-tab' + (t.domKey === activeDom ? ' is-active' : ''), {
+                var tab = el('button', 'nvui-tab' + (t.domKey === activeNow ? ' is-active' : ''), {
                     type: 'button', role: 'tab', id: id + '-tab-' + t.domKey,
                     'data-tab': t.key,
                     'data-key': t.key,
-                    'aria-selected': t.domKey === activeDom ? 'true' : 'false',
+                    'aria-selected': t.domKey === activeNow ? 'true' : 'false',
                     'aria-controls': id + '-pane-' + t.domKey,
-                    tabindex: t.domKey === activeDom ? '0' : '-1',
+                    tabindex: t.domKey === activeNow ? '0' : '-1',
                 });
                 var ic = iconNode(t.icon);
                 if (ic) tab.appendChild(ic);
                 var tabLabelStr = (typeof t.label === 'symbol' || typeof t.key === 'symbol') ? '标签' : String(t.label || t.key);
                 tab.appendChild(document.createTextNode(tabLabelStr));
-                on(tab, 'click', function () { setTabByDom(t.domKey); });
+                on(tab, 'click', function () { tabCtl.switchTo(t.domKey); });
                 tabsNav.appendChild(tab);
             });
             /* NEW-41：符合 WAI-ARIA APG Tabs Pattern 的方向键与 Home/End 键盘导航 */
@@ -1750,7 +3478,7 @@
                 if (!tabs.length) return;
                 var curIdx = -1;
                 for (var i = 0; i < tabs.length; i++) {
-                    if (tabs[i].domKey === activeDom) { curIdx = i; break; }
+                    if (tabs[i].domKey === tabCtl.getActiveDom()) { curIdx = i; break; }
                 }
                 var nextIdx = -1;
                 if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
@@ -1764,7 +3492,7 @@
                 }
                 if (nextIdx !== -1 && nextIdx !== curIdx) {
                     e.preventDefault();
-                    setTabByDom(tabs[nextIdx].domKey);
+                    tabCtl.switchTo(tabs[nextIdx].domKey);
                     var targetTab = tabsNav.querySelector('#' + id + '-tab-' + tabs[nextIdx].domKey);
                     if (targetTab && typeof targetTab.focus === 'function') targetTab.focus();
                 }
@@ -1773,16 +3501,15 @@
         }
 
         var body = el('div', 'nvui-panel-body');
-        panes = new Map();
         tabs.forEach(function (t) {
-            var pane = el('div', 'nvui-tabpane' + (t.domKey === activeDom ? ' is-active' : ''), {
+            var pane = el('div', 'nvui-tabpane' + (t.domKey === activeNow ? ' is-active' : ''), {
                 role: 'tabpanel', id: id + '-pane-' + t.domKey, 'aria-labelledby': id + '-tab-' + t.domKey,
             });
             panes.set(t.domKey, pane);
             body.appendChild(pane);
         });
         panel.appendChild(body);
-
+        var scrollFade = createScrollFade(body);   /* 同 body 生命周期，destroy 时 dispose */
         /* 可选底部操作区 */
         if (opts.footer && opts.footer.length) {
             var footer = el('div', 'nvui-panel-footer');
@@ -1803,16 +3530,16 @@
         if (tabs.length) {
             bottomNav = el('nav', 'nvui-bottom-nav', { 'aria-label': '面板分区（手机）' });
             tabs.forEach(function (t) {
-                var item = el('button', 'nvui-bottom-nav-item' + (t.domKey === activeDom ? ' is-active' : ''), {
+                var item = el('button', 'nvui-bottom-nav-item' + (t.domKey === activeNow ? ' is-active' : ''), {
                     type: 'button', 'aria-label': t.label || t.key,
                     'data-tab': t.key,
                     'data-key': t.key,
                 });
-                if (t.domKey === activeDom) item.setAttribute('aria-current', 'page');
+                if (t.domKey === activeNow) item.setAttribute('aria-current', 'page');
                 var ic = iconNode(t.icon);
                 if (ic) item.appendChild(ic);
                 item.appendChild(el('span', null, { text: t.label || t.key }));
-                on(item, 'click', function () { setTabByDom(t.domKey); });
+                on(item, 'click', function () { tabCtl.switchTo(t.domKey); });
                 bottomNav.appendChild(item);
             });
             panel.appendChild(bottomNav);
@@ -1847,723 +3574,9 @@
             return null;
         }
 
-        /* 持久化调度与视口钳制方法 */
-        function anyPersistEnabled() {
-            return !!(persistConfig && (persistConfig.size || persistConfig.tab || persistConfig.accordion));
-        }
-
-        function schedulePersistSave() {
-            if (!persistConfig || isRestoring || disposed || !anyPersistEnabled()) return;
-            if (persistTimer) clearTimeout(persistTimer);
-            persistTimer = setTimeout(function () {
-                persistTimer = null;
-                flushPersistSave();
-            }, PERSIST_DEBOUNCE_MS);
-        }
-
-        function flushPersistSave(force) {
-            if (!persistConfig || disposed || !anyPersistEnabled()) {
-                return;
-            }
-            var hadTimer = !!persistTimer;
-            if (persistTimer) {
-                clearTimeout(persistTimer);
-                persistTimer = null;
-            }
-            try {
-                var defaultW = (opts && typeof opts.width === 'number' && !isNaN(opts.width)) ? opts.width : 720;
-                var currentW = defaultW;
-                var currentH = null;
-                var isMax = panel.classList.contains('is-maximized');
-                var vp = getViewport();
-                var isMobile = vp.isMobile;
-
-                if (isMobile && loadedState && loadedState.size) {
-                    currentW = loadedState.size.width;
-                    currentH = loadedState.size.height;
-                    isMax = !!loadedState.size.isMaximized;
-                } else {
-                    if (panel.style.width && panel.style.width.indexOf('px') !== -1) {
-                        currentW = parseInt(panel.style.width, 10);
-                    } else if (panel.offsetWidth > 0) {
-                        currentW = panel.offsetWidth;
-                    } else if (loadedState && loadedState.size && typeof loadedState.size.width === 'number') {
-                        currentW = loadedState.size.width;
-                    }
-
-                    if (panel.style.height && panel.style.height.indexOf('px') !== -1) {
-                        currentH = parseInt(panel.style.height, 10);
-                    } else if (panel.offsetHeight > 0 && !isMobile) {
-                        currentH = panel.offsetHeight;
-                    } else if (loadedState && loadedState.size && typeof loadedState.size.height === 'number') {
-                        currentH = loadedState.size.height;
-                    }
-                }
-
-                var currentTabKey = null;
-                if (tabs.length) {
-                    for (var i = 0; i < tabs.length; i++) {
-                        if (tabs[i].domKey === activeDom) {
-                            currentTabKey = tabs[i].key;
-                            break;
-                        }
-                    }
-                }
-
-                /* 原始键可能是 "__proto__" / "constructor" 等，必须用无原型对象承接，
-                   否则普通对象赋值会走原型 setter 而不是写入持久键。 */
-                var currentAccState = Object.create(null);
-                for (var a = 0; a < accList.length; a++) {
-                    var item = accList[a];
-                    /* 已脱离本面板的旧节点不参与保存；否则重渲染后旧状态会反写新节点。 */
-                    if (!isAccordionItemLive(item)) continue;
-                    currentAccState[item.id] = item.node.classList.contains('is-open');
-                }
-                if (loadedState && loadedState.accordion) {
-                    var savedAccKeys = Object.keys(loadedState.accordion);
-                    for (var ki = 0; ki < savedAccKeys.length; ki++) {
-                        var k = savedAccKeys[ki];
-                        if (currentAccState[k] === undefined && Object.prototype.hasOwnProperty.call(loadedState.accordion, k)) {
-                            currentAccState[k] = loadedState.accordion[k];
-                        }
-                    }
-                }
-
-                var toSave = {
-                    version: 1,
-                    timestamp: Date.now(),
-                    size: persistConfig.size ? {
-                        width: currentW,
-                        height: currentH,
-                        isMaximized: isMax,
-                    } : (loadedState ? loadedState.size : null),
-                    tab: persistConfig.tab ? currentTabKey : (loadedState ? loadedState.tab : null),
-                    accordion: persistConfig.accordion ? currentAccState : (loadedState ? loadedState.accordion : null),
-                };
-
-                if (!hadTimer && hasSaved && !force && isStateEqual(toSave, loadedState)) {
-                    return;
-                }
-
-                loadedState = toSave;
-                hasSaved = true;
-                var saveResult = storage.set(storageKey, toSave);
-                if (saveResult && typeof saveResult.catch === 'function') {
-                    saveResult.catch(function (err) {
-                        warn('flushPersistSave(): 异步保存状态失败', err);
-                    });
-                }
-                debug('flushPersistSave(): 已保存面板状态 key=' + storageKey);
-            } catch (e) {
-                warn('flushPersistSave(): 保存布局状态失败', e);
-            }
-        }
-
-        function applyLoadedState(saved) {
-            if (!saved || typeof saved !== 'object') {
-                isInitialized = true;
-                return;
-            }
-            isRestoring = true;
-            try {
-                // 1. 恢复尺寸
-                if (persistConfig && persistConfig.size && saved.size) {
-                    if (saved.size.isMaximized) {
-                        panel.classList.add('is-maximized');
-                    } else {
-                        panel.classList.remove('is-maximized');
-                    }
-                    var clamped = clampPanelLayout(saved.size, saved.position, opts);
-                    if (clamped.isMobile) {
-                        panel.style.width = '';
-                        panel.style.height = '';
-                    } else {
-                        if (saved.size.isMaximized) {
-                            panel.style.width = 'calc(100vw - 32px)';
-                            panel.style.height = 'calc(100vh - 32px)';
-                        } else {
-                            if (clamped.styleWidth) panel.style.width = clamped.styleWidth;
-                            if (clamped.styleHeight) panel.style.height = clamped.styleHeight;
-                        }
-                    }
-                }
-
-                // 2. 恢复 Tab（支持数值 0 及失效/删除 key 优雅回退）
-                if (persistConfig && persistConfig.tab && saved.tab !== undefined && saved.tab !== null) {
-                    var rawSavedKey = String(saved.tab);
-                    var hasTabKey = keyMap.has(rawSavedKey);
-                    if (!hasTabKey) {
-                        for (var tIdx = 0; tIdx < tabs.length; tIdx++) {
-                            if (tabs[tIdx].domKey === rawSavedKey) {
-                                hasTabKey = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (hasTabKey) {
-                        setTab(saved.tab);
-                    } else if (tabs.length) {
-                        warn('applyLoadedState(): 存储中的标签 key "' + rawSavedKey + '" 不存在或已失效，已回退到首个可用标签');
-                        setTabByDom(tabs[0].domKey);
-                    }
-                }
-
-                // 3. 恢复 Accordion
-                if (persistConfig && persistConfig.accordion && saved.accordion) {
-                    for (var a = 0; a < accList.length; a++) {
-                        var item = accList[a];
-                        if (Object.prototype.hasOwnProperty.call(saved.accordion, item.id)
-                            && typeof saved.accordion[item.id] === 'boolean') {
-                            item.node.setOpen(saved.accordion[item.id]);
-                        }
-                    }
-                }
-            } finally {
-                isRestoring = false;
-                isInitialized = true;
-            }
-        }
-
-        function applyClamping() {
-            if (!isDomAvailable()) return;
-            var vp = getViewport();
-            if (vp.isMobile) {
-                panel.style.width = '';
-                panel.style.height = '';
-                return;
-            }
-            var isMax = panel.classList.contains('is-maximized');
-            if (isMax) {
-                panel.style.width = 'calc(100vw - 32px)';
-                panel.style.height = 'calc(100vh - 32px)';
-                return;
-            }
-
-            var targetW = null;
-            if (panel.style.width && panel.style.width.indexOf('px') !== -1) {
-                targetW = parseInt(panel.style.width, 10);
-            } else if (loadedState && loadedState.size && typeof loadedState.size.width === 'number') {
-                targetW = loadedState.size.width;
-            } else if (typeof opts.width === 'number' && !isNaN(opts.width)) {
-                targetW = opts.width;
-            }
-
-            var targetH = null;
-            if (panel.style.height && panel.style.height.indexOf('px') !== -1) {
-                targetH = parseInt(panel.style.height, 10);
-            } else if (loadedState && loadedState.size && typeof loadedState.size.height === 'number') {
-                targetH = loadedState.size.height;
-            }
-
-            if (targetW !== null || targetH !== null) {
-                var clamped = clampPanelLayout({ width: targetW, height: targetH }, null, opts);
-                if (clamped.styleWidth) panel.style.width = clamped.styleWidth;
-                if (clamped.styleHeight) panel.style.height = clamped.styleHeight;
-            }
-        }
-
-        /* ------------------------------------------------------------------
-         * Issue #11：折叠条接管（公开注册入口 panel.trackAccordion / adoptAccordions）
-         *
-         * 原实现只认两条注册路径：panel.addAccordion()，以及 panel.addNode() 且
-         * 节点自带 setOpen —— 而 setOpen 只有 accordion() 工厂产物才有。插件用
-         * HTML 字符串注入 .nvui-acc（最常见写法）因此永远进不了 accList，
-         * 存下来的 accordion 是空对象。这里把「注册」改成调用方可显式声明：
-         *   1) 幂等：同一节点重复 track / adopt 只登记一次，返回既有 id；
-         *   2) 键优先级：显式 id > node.id > data-nvui-acc-key > 面板内 DOM 顺序；
-         *      三者都缺失时生成 acc_auto_<n> 并只警告一次（顺序变化会错位）；
-         *   3) 与已有行为共存：节点已自带 setOpen（工厂产物或调用方自管）时**不**
-         *      接管点击，只包一层保存钩子，避免双重 toggle；
-         *   4) 纯 DOM 折叠条（没有 setOpen）：补齐 setOpen（恢复 / 清除需要），
-         *      **默认不绑定点击** —— 调用方常已有委托监听，kit 不猜测，避免双重
-         *      toggle；确实需要 kit 提供默认开合时显式传 { bind: true }；
-         *   5) persist.accordion 关闭时：只补行为，不登记、不写存储；
-         *   6) destroy() 后统一解绑，避免脱离 DOM 的节点继续触发落盘。
-         * ------------------------------------------------------------------ */
-
-        function accordionHeadOf(accNode) {
-            if (accNode.head) return accNode.head;
-            return (accNode.querySelector ? accNode.querySelector('.nvui-acc-head') : null);
-        }
-
-        function bindAccordionEvent(target, type, handler, owner) {
-            if (!target || typeof target.addEventListener !== 'function') return null;
-            target.addEventListener(type, handler, false);
-            var binding = { target: target, type: type, handler: handler };
-            if (owner) {
-                if (!owner.bindings) owner.bindings = [];
-                owner.bindings.push(binding);
-            } else {
-                accBindings.push(binding);
-            }
-            return binding;
-        }
-
-        function unbindAccordionBinding(binding) {
-            if (!binding) return;
-            try { binding.target.removeEventListener(binding.type, binding.handler, false); } catch (e) {}
-        }
-
-        function unbindAccordionItem(item) {
-            if (!item) return;
-            if (item.bindings) {
-                for (var i = 0; i < item.bindings.length; i++) {
-                    unbindAccordionBinding(item.bindings[i]);
-                }
-                item.bindings = [];
-            }
-            var node = item.node;
-            if (node && item.wrappedSetOpen && node.setOpen === item.wrappedSetOpen) {
-                try {
-                    if (item.hadSetOpenProp) node.setOpen = item.origSetOpen;
-                    else delete node.setOpen;
-                } catch (e) {}
-            }
-        }
-
-        function unbindAccordionEvents() {
-            for (var i = 0; i < accBindings.length; i++) {
-                unbindAccordionBinding(accBindings[i]);
-            }
-            accBindings = [];
-            for (var j = 0; j < accList.length; j++) {
-                unbindAccordionItem(accList[j]);
-            }
-            accList = [];
-        }
-
-        /* 纯 DOM 折叠条的行为补齐：只切 .is-open 与 aria-expanded，不重建 DOM。
-         * 注意：setOpen 一定要补（恢复 / clearLayoutState 要调用它），但**点击**只在
-         * 调用方显式要求（bind: true）时才接管 —— 否则极易与插件自己的委托监听叠加成
-         * 双重 toggle。节点已有 setOpen 时一律不接管点击，只包保存钩子。 */
-        function ensureAccordionBehavior(accNode, bindClick, owner) {
-            if (typeof accNode.setOpen === 'function') return false;
-            accNode.setOpen = function (v) {
-                var open = !!v;
-                accNode.classList.toggle('is-open', open);
-                var h = accordionHeadOf(accNode);
-                if (h && typeof h.setAttribute === 'function') {
-                    h.setAttribute('aria-expanded', open ? 'true' : 'false');
-                }
-                if (!open) restoreFocusFromCollapsedAccordion(accNode);
-            };
-            if (bindClick === true) {
-                bindAccordionEvent(accordionHeadOf(accNode), 'click', function () {
-                    accNode.setOpen(!accNode.classList.contains('is-open'));
-                }, owner);
-            }
-            return true;
-        }
-
-        function findAccordionItem(accNode) {
-            for (var i = 0; i < accList.length; i++) {
-                if (accList[i].node === accNode) return accList[i];
-            }
-            return null;
-        }
-
-        function findAccordionItemById(accId) {
-            for (var i = 0; i < accList.length; i++) {
-                if (accList[i].id === accId) return accList[i];
-            }
-            return null;
-        }
-
-        function accordionIdTaken(candidate) {
-            return !!findAccordionItemById(candidate);
-        }
-
-        function isAccordionItemLive(item) {
-            return !!(item && item.node && panel.contains && panel.contains(item.node));
-        }
-
-        /** 稳定键推导：显式 id > DOM id > data-nvui-acc-key；都没有返回 null。
-         *  持久化键只是普通对象键，不需要满足 DOM id 语法；这里保留原始键，
-         *  否则不同中文/非 ASCII 键会被 sanitizeIdPart 折叠成同一个键。 */
-        function deriveAccordionId(accNode, explicitId) {
-            if (explicitId !== undefined && explicitId !== null && String(explicitId) !== '') {
-                return String(explicitId);
-            }
-            if (accNode.id) return String(accNode.id);
-            if (typeof accNode.getAttribute === 'function') {
-                var dataKey = accNode.getAttribute('data-nvui-acc-key');
-                if (dataKey) return String(dataKey);
-            }
-            return null;
-        }
-
-        /** 兜底键：面板内 .nvui-acc 的 DOM 顺序，比 accList.length+1 更可复现 */
-        function autoAccordionId(accNode) {
-            var all = panel.querySelectorAll ? panel.querySelectorAll('.nvui-acc') : null;
-            var idx = all ? Array.prototype.indexOf.call(all, accNode) : -1;
-            if (idx < 0) idx = accList.length;
-            return 'acc_auto_' + (idx + 1);
-        }
-
-        /** 生成键的唯一化：已被活动节点占用时追加序号；只被脱离节点占用时
-         *  返回原键，由 panelTrackAccordion 走「替换旧条目」路径。 */
-        function uniqueAccordionId(base) {
-            var rootId = String(base || 'acc');
-            var candidate = rootId;
-            var suffix = 2;
-            while (true) {
-                var item = findAccordionItemById(candidate);
-                if (!item || !isAccordionItemLive(item)) return candidate;
-                candidate = rootId + '-' + suffix;
-                suffix += 1;
-            }
-        }
-
-        /** 工厂标题兜底键：ASCII 标题保留 v2.5 的 sanitize 结果（避免无谓迁移），
-         *  含非 ASCII 的标题保留原始标题（中文标题不再全部折叠成 "__"）。 */
-        function titleAccordionId(title, fallback) {
-            var raw = (title === null || title === undefined) ? '' : String(title);
-            if (!raw) return uniqueAccordionId(fallback);
-            if (/[^\x00-\x7F]/.test(raw)) return uniqueAccordionId(raw);
-            return uniqueAccordionId(sanitizeIdPart(raw, fallback));
-        }
-
-        function removeAccordionItem(item) {
-            var idx = accList.indexOf(item);
-            if (idx >= 0) accList.splice(idx, 1);
-            unbindAccordionItem(item);
-        }
-
-        function registerAccordionItem(item) {
-            var accNode = item.node;
-            accList.push(item);
-            if (persistConfig && persistConfig.accordion && loadedState && loadedState.accordion
-                && Object.prototype.hasOwnProperty.call(loadedState.accordion, item.id)
-                && typeof loadedState.accordion[item.id] === 'boolean') {
-                accNode.setOpen(loadedState.accordion[item.id]);
-            }
-            var head = accordionHeadOf(accNode);
-            if (head) {
-                /* 只负责「点击后落盘」；开合行为由工厂或 ensureAccordionBehavior 提供 */
-                bindAccordionEvent(head, 'click', function () {
-                    if (persistConfig && persistConfig.accordion && !isRestoring && !disposed) {
-                        schedulePersistSave();
-                    }
-                }, item);
-            }
-            var baseSetOpen = accNode.setOpen;
-            var wrappedSetOpen = function (v) {
-                baseSetOpen.call(accNode, v);
-                /* 调用方自带的 setOpen 未必处理焦点回收，这里统一兜底（Issue #13）。 */
-                if (!v) restoreFocusFromCollapsedAccordion(accNode);
-                if (persistConfig && persistConfig.accordion && !isRestoring && !disposed) {
-                    schedulePersistSave();
-                }
-            };
-            accNode.setOpen = wrappedSetOpen;
-            item.wrappedSetOpen = wrappedSetOpen;
-        }
-
-        function panelTrackAccordion(accNode, explicitId, options) {
-            if (!accNode || accNode.nodeType !== 1 || !accNode.classList || !accNode.classList.contains('nvui-acc')) {
-                warn('trackAccordion(): 传入节点不是 .nvui-acc 元素，已忽略');
-                return null;
-            }
-            /* 已挂在别的 kit 面板里的折叠条不越界接管（尚未插入 DOM 的节点不受影响） */
-            if (typeof accNode.closest === 'function') {
-                var ownerPanel = accNode.closest('.nvui-panel');
-                if (ownerPanel && ownerPanel !== panel) {
-                    warn('trackAccordion(): 该折叠条属于另一个面板，已忽略（每个面板只接管自己的内容）');
-                    return null;
-                }
-            }
-            /* 已连接却不在本面板：外部容器 / 其它文档，拒绝；
-               detached 节点保持既有契约（允许插入前预注册）。 */
-            if (accNode.isConnected && !panel.contains(accNode)) {
-                warn('trackAccordion(): 该折叠条不在本面板内，已忽略（每个面板只接管自己的内容）');
-                return null;
-            }
-            /* 已销毁的面板不再接受新接管，也不再挂任何监听 */
-            if (disposed) return null;
-            /* 允许省略 id：trackAccordion(node, { bind: false }) */
-            if (explicitId && typeof explicitId === 'object') {
-                options = options || explicitId;
-                explicitId = undefined;
-            }
-            var existing = findAccordionItem(accNode);
-            if (existing) {
-                var wanted = deriveAccordionId(accNode, explicitId);
-                if (wanted && wanted !== existing.id) {
-                    warn('trackAccordion(): 节点已注册为 "' + existing.id + '"，忽略新 id "' + wanted + '"（首次注册优先）');
-                }
-                return existing.id;
-            }
-            var opt = (options && typeof options === 'object') ? options : {};
-            /* 行为补齐与持久化分离：即使不持久化，注入的折叠条也应该点得动 */
-            if (!persistConfig || !persistConfig.accordion) {
-                ensureAccordionBehavior(accNode, opt.bind, null);
-                return null;
-            }
-
-            var accId = deriveAccordionId(accNode, explicitId);
-            if (!accId) {
-                accId = uniqueAccordionId(autoAccordionId(accNode));
-                if (!autoKeyWarned) {
-                    autoKeyWarned = true;
-                    warn('trackAccordion(): 折叠条缺少稳定键（id / data-nvui-acc-key），已按面板内顺序生成 "' + accId + '"；DOM 顺序变化会导致状态错位，建议注入时给出 id');
-                }
-            }
-            var idItem = findAccordionItemById(accId);
-            if (idItem) {
-                if (isAccordionItemLive(idItem)) {
-                    warn('trackAccordion(): id "' + accId + '" 已被另一折叠条占用，本条不注册（避免状态互相覆盖）');
-                    return null;
-                }
-                /* 同稳定键的新节点替换已经脱离本面板的旧条目：
-                   先解绑旧节点的 kit 监听并恢复它的 setOpen，再登记新节点。 */
-                removeAccordionItem(idItem);
-            }
-
-            var item = {
-                id: accId,
-                node: accNode,
-                bindings: [],
-                hadSetOpenProp: Object.prototype.hasOwnProperty.call(accNode, 'setOpen'),
-                origSetOpen: accNode.setOpen,
-                wrappedSetOpen: null,
-            };
-            ensureAccordionBehavior(accNode, opt.bind, item);
-            registerAccordionItem(item);
-            return accId;
-        }
-
-        function panelAdoptAccordions(root, options) {
-            if (!root || typeof root.querySelectorAll !== 'function') {
-                warn('adoptAccordions(): 需要传入元素 / DocumentFragment 容器，已忽略');
-                return 0;
-            }
-            var doc = panel.ownerDocument;
-            if (root === doc || (doc && (root === doc.documentElement || root === doc.body))) {
-                warn('adoptAccordions(): 拒绝扫描 document / body，请传入本面板的容器（如 panel.body）');
-                return 0;
-            }
-            /* 已连接的外部容器拒绝；detached 元素 / DocumentFragment 允许预注册。 */
-            if (root.isConnected && root !== panel && !panel.contains(root)) {
-                warn('adoptAccordions(): 容器不在本面板内，已忽略（每个面板只接管自己的内容）');
-                return 0;
-            }
-            var count = 0;
-            function adoptNode(node) {
-                var known = !!findAccordionItem(node);
-                var id = panelTrackAccordion(node, undefined, options);
-                if (id && !known) count += 1;
-            }
-            /* root 自身就是折叠条时也要接管（不能只扫后代） */
-            if (root.nodeType === 1 && root.classList && root.classList.contains('nvui-acc')) {
-                adoptNode(root);
-            }
-            var nodes = root.querySelectorAll('.nvui-acc');
-            for (var i = 0; i < nodes.length; i++) {
-                adoptNode(nodes[i]);
-            }
-            return count;
-        }
-
-        function cleanupPersist() {
-            if (persistConfig) {
-                try { window.removeEventListener('resize', onWindowResize); } catch (e) {}
-                if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = null; }
-                /* 先冲刷最后一次状态，再置 disposed —— 顺序不能反，否则 flush 会被拦掉 */
-                flushPersistSave();
-                if (resizeObserver) {
-                    try { resizeObserver.disconnect(); } catch (e) {}
-                    resizeObserver = null;
-                }
-            }
-            disposed = true;
-            unbindAccordionEvents();
-        }
-
-        function panelClearLayoutState() {
-            if (persistTimer) {
-                clearTimeout(persistTimer);
-                persistTimer = null;
-            }
-            clearLayoutState(opts.id || id, storage);
-            loadedState = null;
-            hasSaved = false;
-            panel.style.width = '';
-            panel.style.height = '';
-            panel.classList.remove('is-maximized');
-            if (tabs.length) {
-                setTabByDom(tabs[0].domKey);
-            }
-            for (var a = 0; a < accList.length; a++) {
-                if (isAccordionItemLive(accList[a])) accList[a].node.setOpen(false);
-            }
-            if (tabsNav) syncTabsIndicator(tabsNav, false);
-        }
-
-        var onWindowResize = function () {
-            if (overlay.hidden || overlay.classList.contains('is-closing')) return;
-            if (resizeRaf) cancelAnimationFrame(resizeRaf);
-            resizeRaf = requestAnimationFrame(function () {
-                resizeRaf = null;
-                applyClamping();
-                if (tabsNav) syncTabsIndicator(tabsNav, false);
-            });
-        };
-
-        if (persistConfig) {
-            try {
-                var raw = storage.get(storageKey);
-                if (raw && typeof raw.then === 'function') {
-                    raw.then(function (val) {
-                        loadedState = val;
-                        applyLoadedState(loadedState);
-                    }).catch(function (err) {
-                        warn('createPanel(): 异步读取存储失败', err);
-                        isInitialized = true;
-                    });
-                } else {
-                    loadedState = raw;
-                    applyLoadedState(loadedState);
-                }
-            } catch (err) {
-                warn('createPanel(): 读取存储异常', err);
-                isInitialized = true;
-            }
-
-            var lastObservedW = null;
-            var lastObservedH = null;
-
-            if (persistConfig.size && typeof ResizeObserver !== 'undefined' && isDomAvailable()) {
-                try {
-                    resizeObserver = new ResizeObserver(function () {
-                        if (isRestoring || !isInitialized) return;
-                        if (overlay.hidden || overlay.classList.contains('is-closing')) return;
-                        var vp = getViewport();
-                        if (vp.isMobile) return;
-                        var curW = Math.round(panel.offsetWidth);
-                        var curH = Math.round(panel.offsetHeight);
-                        if (lastObservedW === null) {
-                            lastObservedW = curW;
-                            lastObservedH = curH;
-                            return;
-                        }
-                        if (isSuppressedForUpdate) {
-                            lastObservedW = curW;
-                            lastObservedH = curH;
-                            return;
-                        }
-                        if (curW === lastObservedW && curH === lastObservedH) return;
-                        lastObservedW = curW;
-                        lastObservedH = curH;
-                        schedulePersistSave();
-                    });
-                    resizeObserver.observe(panel);
-                } catch (e) {
-                    warn('createPanel(): ResizeObserver 注册失败', e);
-                }
-            }
-        }
-
-        /** 按 domKey 切换标签（内部用） */
-        function setTabByDom(domKey) {
-            if (!panes.get(domKey)) return;
-            var prevDom = activeDom;
-            activeDom = domKey;
-            if (tabsNav) {
-                Array.prototype.forEach.call(tabsNav.querySelectorAll('.nvui-tab'), function (tab) {
-                    var on_ = tab.id === id + '-tab-' + domKey;
-                    tab.classList.toggle('is-active', on_);
-                    tab.setAttribute('aria-selected', on_ ? 'true' : 'false');
-                    tab.setAttribute('tabindex', on_ ? '0' : '-1');
-                });
-                syncTabsIndicator(tabsNav, true);
-            }
-            if (bottomNav) {
-                Array.prototype.forEach.call(bottomNav.querySelectorAll('.nvui-bottom-nav-item'), function (item, index) {
-                    var on_ = tabs[index] && tabs[index].domKey === domKey;
-                    item.classList.toggle('is-active', on_);
-                    if (on_) item.setAttribute('aria-current', 'page');
-                    else item.removeAttribute('aria-current');
-                });
-            }
-            /* 只切换「旧 pane → 新 pane」两个元素（NEW-09）：
-               原实现每次全量遍历所有 pane 并逐个 classList.toggle，
-               tabs 数量 N 时切换成本 O(N) 且每个 pane 都触发样式失效。 */
-            var prevPane = panes.get(prevDom);
-            var nextPane = panes.get(domKey);
-            if (prevPane && prevPane !== nextPane) prevPane.classList.remove('is-active');
-            if (nextPane) nextPane.classList.add('is-active');
-            if (persistConfig && persistConfig.tab && !isRestoring) {
-                schedulePersistSave();
-            }
-        }
-
-        /**
-         * 按调用方给的原始 key 切换标签（对外契约不变）。
-         * 重复 key 取第一个（与 keyMap 一致），非法 key 静默忽略。
-         */
-        function setTab(key) {
-            if (key === null || key === undefined) return;
-            var raw = String(key);
-            var domKey = keyMap.get(raw);
-            if (!domKey) {
-                /* 也允许直接传内部 domKey */
-                for (var i = 0; i < tabs.length; i++) {
-                    if (tabs[i].domKey === raw) { domKey = raw; break; }
-                }
-            }
-            if (!domKey) {
-                warn('setTab(): 未知标签 key "' + raw + '"，已忽略');
-                return;
-            }
-            setTabByDom(domKey);
-        }
+        persist.bootstrap();
 
         /** 在 scope 内取第一个「焦点陷阱认可」的可聚焦元素 */
-        function firstTrapFocusable(scope) {
-            if (!scope || typeof scope.querySelectorAll !== 'function') return null;
-            var list = scope.querySelectorAll(FOCUSABLE);
-            for (var i = 0; i < list.length; i++) {
-                if (isTrapFocusable(list[i])) return list[i];
-            }
-            return null;
-        }
-
-        /**
-         * 打开面板后的初始焦点（Issue #13）。
-         * 只在**当前激活 pane** 里选目标：持久化恢复到非首 tab 时，
-         * 不能在整块 panel 里找 .is-primary —— 那会命中隐藏 pane，
-         * focus() 静默失败后焦点停在 Kit 载体上。
-         * 回退链：当前 pane 的 primary → 当前 pane 首个可见控件 →
-         * 当前 tab 按钮 → panel 内其它 primary → 关闭按钮 → 面板容器。
-         */
-        function focusBody() {
-            requestAnimationFrame(function () {
-                var pane = activeDom ? panes.get(activeDom) : null;
-                var target = null;
-                if (pane) {
-                    var primary = q('.nvui-btn.is-primary', pane);
-                    if (primary && isTrapFocusable(primary)) target = primary;
-                    if (!target) target = firstTrapFocusable(pane);
-                }
-                if (!target && activeDom) {
-                    var tabBtn = document.getElementById(id + '-tab-' + activeDom);
-                    if (tabBtn && isTrapFocusable(tabBtn)) target = tabBtn;
-                }
-                if (!target) {
-                    var anyPrimary = q('.nvui-btn.is-primary', panel);
-                    if (anyPrimary && isTrapFocusable(anyPrimary)) target = anyPrimary;
-                }
-                if (!target && closeBtn && isTrapFocusable(closeBtn)) target = closeBtn;
-                if (target && typeof target.focus === 'function') {
-                    target.focus();
-                    if (document.activeElement === target) return;
-                }
-                /* 末级兜底：面板容器本身，确保焦点不留在 Kit 载体 / BODY */
-                if (!panel.hasAttribute('tabindex')) panel.setAttribute('tabindex', '-1');
-                if (typeof panel.focus === 'function' && isFocusable(panel)) panel.focus();
-            });
-        }
-
         function openPanel() {
             opener = document.activeElement;
             overlay.classList.remove('is-closing');
@@ -2575,80 +3588,20 @@
             if (hasThemeToggle && themeToggleBtn && typeof updateThemeToggleUi === 'function') {
                 updateThemeToggleUi(isCurrentLight());
             }
-            if (persistConfig) {
-                applyClamping();
-                on(window, 'resize', onWindowResize);
-            }
-            focusBody();
+            persist.onOpen();
+            focusChain.focusBody();
             if (tabsNav) {
                 setTimeout(function () { syncTabsIndicator(tabsNav, false); }, 0);
             }
         }
 
         function closePanel() {
-            if (persistConfig) {
-                try { window.removeEventListener('resize', onWindowResize); } catch (e) {}
-                if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = null; }
-                flushPersistSave();
-            }
+            persist.onClose();
             closeLayer(dialog, overlay, function () {
-                restoreFocus();
+                focusChain.restoreFocus();
                 opener = null;
                 if (typeof opts.onClose === 'function') opts.onClose();
             });
-        }
-
-        /**
-         * 焦点归还：优先还给触发元素。
-         * 但触发元素可能已经不可聚焦了 —— 典型场景是 SillyTavern 的 wand 扩展菜单：
-         * 点击菜单项后菜单会自动收起，触发按钮变成不可见，focus() 静默失败，
-         * 焦点就掉到了 body，键盘用户彻底失去位置。
-         * 所以这里做三级兜底：触发元素 -> 备用元素(focusFallback) -> 面板容器。
-         */
-        function restoreFocus() {
-            if (opener && typeof opener.focus === 'function' && isFocusable(opener)) {
-                opener.focus();
-                if (document.activeElement === opener) return;
-            }
-            var fb = opts.focusFallback;
-            var target = null;
-            if (typeof fb === 'string') {
-                target = resolveFocusFallback(fb);
-            } else if (fb && typeof fb.focus === 'function') {
-                target = fb;
-            }
-            if (target && isFocusable(target)) {
-                target.focus();
-                if (document.activeElement === target) return;
-            }
-            /* 第三级：面板容器。
-               注意此时 overlay 已被 hidden / dialog 已 close，
-               面板容器不在渲染树里，focus() 会静默失败 —— 焦点就会掉到 BODY。
-               所以这里先做可见性判定，失败则继续降级。 */
-            if (typeof panel.focus === 'function' && isFocusable(panel)) {
-                if (!panel.hasAttribute('tabindex')) panel.setAttribute('tabindex', '-1');
-                panel.focus();
-                if (document.activeElement === panel) return;
-            }
-            /* 第四级（NEW-03 补强）：焦点归还链全部落空时，
-               绝不能让焦点掉到 BODY —— 键盘用户会彻底失去位置。
-               这里退到宿主文档里第一个「可见且可聚焦」的元素上。 */
-            focusFirstVisible();
-        }
-
-        /**
-         * 把焦点交给宿主页面里第一个可见可聚焦的元素（末级兜底）。
-         * 若宿主页面一个都没有，则保持现状（焦点留在 BODY）并告警。
-         */
-        function focusFirstVisible() {
-            var list = document.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])');
-            for (var i = 0; i < list.length; i++) {
-                var cand = list[i];
-                if (!cand || !isFocusable(cand)) continue;
-                try { cand.focus(); } catch (err) { continue; }
-                if (document.activeElement === cand) return;
-            }
-            warn('restoreFocus(): 所有焦点归还兜底均不可用，焦点可能停留在 body');
         }
 
         on(closeBtn, 'click', closePanel);
@@ -2658,25 +3611,21 @@
            宿主红线禁止 showModal()（会给文档加 inert），所以「模态」是半手动实现的：
            面板声明了 aria-modal="true"，就必须真的把键盘焦点圈在面板内，
            否则读屏按模态处理、键盘却能跑到背景页 —— 声明与行为不符。
-           这里监听面板内的 Tab / Shift+Tab，在首尾之间循环。 */
-        var FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+           Tab / Shift+Tab 的循环判定抽到模块级 trapTabFocus()，避免 createPanel 继续膨胀。 */
+        /* G-01 第三步：焦点链抽到模块级 createFocusChain；closeBtn / panes 此刻已就绪，
+           activeDom 会随切 tab 变化，故仍以 getter 传入。 */
+        var focusChain = createFocusChain({
+            panel: panel,
+            id: id,
+            closeBtn: function () { return closeBtn; },
+            activeDom: function () { return tabCtl ? tabCtl.getActiveDom() : null; },
+            panes: function () { return panes; },
+            opener: function () { return opener; },
+            focusFallback: function () { return opts.focusFallback; },
+        });
         on(panel, 'keydown', function (event) {
             if (event.key !== 'Tab' || overlay.hidden) return;
-            var items = Array.prototype.filter.call(
-                panel.querySelectorAll(FOCUSABLE),
-                isTrapFocusable
-            );
-            if (!items.length) return;
-            var first = items[0];
-            var last = items[items.length - 1];
-            var current = document.activeElement;
-            if (event.shiftKey && (current === first || !panel.contains(current))) {
-                event.preventDefault();
-                last.focus();
-            } else if (!event.shiftKey && (current === last || !panel.contains(current))) {
-                event.preventDefault();
-                first.focus();
-            }
+            trapTabFocus(event, panel, PANEL_FOCUSABLE);
         });
 
         /* Esc 关闭：走全局单例调度器，而不是给每个面板挂一个永久的
@@ -2689,50 +3638,19 @@
             function () { return overlay.isConnected; }
         );
 
-        /**
-         * 把节点追加到指定标签的面板。
-         * key 用调用方给的原始 key（契约不变）；找不到时回退到当前激活面板，
-         * 再回退到第一个面板，最后才落到 body（无标签的单页面板）。
-         */
-        function appendToPane(key, node) {
-            var domKey = null;
-            if (key !== null && key !== undefined) {
-                var raw = String(key);
-                domKey = keyMap.get(raw) || null;
-                if (!domKey) {
-                    for (var i = 0; i < tabs.length; i++) {
-                        if (tabs[i].domKey === raw) { domKey = raw; break; }
-                    }
-                }
-                if (!domKey) {
-                    warn('addNode(): 未知标签 key "' + raw + '"，已回退到可见面板');
-                }
-            }
-            /* 回退链（NEW-15）：有效 key → 当前激活 pane → 第一个 pane → body。
-               报告原文建议「回退第一个 pane」，但首个 pane 往往处于未激活（不可见）状态，
-               内容落进去等于「看不见」；当前激活 pane 一定可见，
-               且同样满足报告的真正诉求 —— 绝不落到 body（body 不属于任何 tabpane，
-               内容会既不在导航语义下、也不在任何标签的可见区域内）。 */
-            var pane = null;
-            if (domKey && panes.get(domKey)) pane = panes.get(domKey);
-            else if (activeDom && panes.get(activeDom)) pane = panes.get(activeDom);
-            else if (tabs.length && panes.get(tabs[0].domKey)) pane = panes.get(tabs[0].domKey);
-            if (!pane) pane = body;
-            append(pane, node);
-            return node;
-        }
-
-        function addNode(key, node) {
-            appendToPane(key, node);
-            if (!disposed && persistConfig && persistConfig.accordion
-                && node && node.classList && node.classList.contains('nvui-acc')
-                && typeof node.setOpen === 'function' && !findAccordionItem(node)) {
-                var accId = node.id ? String(node.id) : uniqueAccordionId('acc-' + (accList.length + 1));
-                panelTrackAccordion(node, accId, { bind: false });
-            }
-            return node;
-        }
-
+        /* 节点写入器（G-01 第六步）：回退链与 accordion 自动接管都在 factory 内 */
+        var writer = createPaneWriter({
+            body: body,
+            persist: persist,
+            appendNode: append,
+            warn: warn,
+            tabs: function () { return tabs; },
+            keyMap: function () { return keyMap; },
+            panes: function () { return panes; },
+            activeDom: function () { return tabCtl.getActiveDom(); },
+            acc: function () { return acc; },
+            isDisposed: function () { return disposed; },
+        });
         /**
          * 销毁面板（NEW-16：让宿主能收到 dialog 的 close 事件）。
          *
@@ -2753,16 +3671,16 @@
          * 摘除动作本身幂等（removed 标志），重复触发无害。
          */
         function destroy() {
-            if (glassMediaCleanup) { glassMediaCleanup(); glassMediaCleanup = null; }
+            glassCtl.dispose();
             restoreForeignNodes(dialog);
             unregisterEscapeHandler(closePanel);
             var removed = false;
             var onClose = function () {
-                dialog.removeEventListener('close', onClose);
+                off(dialog, 'close', onClose);
                 setTimeout(remove, 0);
             };
             if (dialog && dialog.open) {
-                try { dialog.addEventListener('close', onClose); dialog.close(); }
+                try { on(dialog, 'close', onClose); dialog.close(); }
                 catch (err) { remove(); }
                 setTimeout(remove, 50);
             } else { remove(); }
@@ -2771,14 +3689,14 @@
                 removed = true;
                 if (dialog && dialog.parentNode) dialog.parentNode.removeChild(dialog);
                 if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
-                if (updatePill && updatePill.parentNode) {
-                    updatePill.parentNode.removeChild(updatePill);
-                }
-                updatePill = null;
-                currentUpdateConfig = null;
+                updateCtl.clear();
             }
             opener = null;
-            cleanupPersist();
+            /* 先冲刷最后一次状态，再置 disposed —— 顺序不能反，否则 flush 会被拦掉 */
+            persist.cleanup();
+            disposed = true;
+            acc.unbindAll();
+            scrollFade.dispose(); if (resizeGrip) resizeGrip.dispose();
             if (typeof opts.destroy === 'function') opts.destroy();
         }
 
@@ -2793,66 +3711,53 @@
             open: openPanel,
             close: closePanel,
             destroy: destroy,
-            setTab: setTab,
-            showUpdate: showUpdate,
+            setTab: tabCtl.setByKey,
+            showUpdate: updateCtl.show,
             syncIndicator: function () { if (tabsNav) syncTabsIndicator(tabsNav, false); },
-            addNode: addNode,
-            addSwitch: function (key, o) { return addNode(key, switchRow(o)); },
-            addInput: function (key, o) { return addNode(key, inputRow(o)); },
+            addNode: writer.addNode,
+            addSwitch: function (key, o) { return writer.addNode(key, switchRow(o)); },
+            addInput: function (key, o) { return writer.addNode(key, inputRow(o)); },
             addAccordion: function (key, o) {
-                var acc = accordion(o);
-                appendToPane(key, acc);
-                if (!disposed && persistConfig && persistConfig.accordion) {
+                /* 注意：局部变量不能叫 acc —— 那是 accordion 注册表的名字（G-01） */
+                var node = accordion(o);
+                writer.appendToPane(key, node);
+                if (!disposed && persist.accordionEnabled()) {
                     var accId;
                     if (o && o.id) {
                         accId = String(o.id);
                     } else if (o && o.title) {
-                        accId = titleAccordionId(o.title, 'acc-' + (accList.length + 1));
+                        accId = acc.titleId(o.title, 'acc-' + (acc.list.length + 1));
                     } else {
-                        accId = uniqueAccordionId('acc-' + (accList.length + 1));
+                        accId = acc.uniqueId('acc-' + (acc.list.length + 1));
                     }
-                    panelTrackAccordion(acc, accId, { bind: false });
+                    acc.track(node, accId, { bind: false });
                 }
-                return acc;
+                return node;
             },
-            trackAccordion: panelTrackAccordion,
-            adoptAccordions: panelAdoptAccordions,
-            addProgress: function (key, o) { return addNode(key, progress(o)); },
-            addSectionTitle: function (key, text) { return addNode(key, el('div', 'nvui-section-title', { text: text })); },
-            clearLayoutState: panelClearLayoutState,
-            flushPersistSave: flushPersistSave,
+            trackAccordion: acc.track,
+            adoptAccordions: acc.adopt,
+            addProgress: function (key, o) { return writer.addNode(key, progress(o)); },
+            addSectionTitle: function (key, text) { return writer.addNode(key, el('div', 'nvui-section-title', { text: text })); },
+            clearLayoutState: persist.clearLayout,
+            getLayoutState: persist.getLayout,
+            setLayoutState: persist.setLayout,
+            flushPersistSave: persist.flush,
             setSize: function (w, h) {
-                if (typeof w === 'number') panel.style.width = w + 'px';
-                if (typeof h === 'number') panel.style.height = h + 'px';
-                applyClamping();
-                if (persistConfig && persistConfig.size) schedulePersistSave();
+                /* 载体由 writePanelSize 决定（变量 / legacy 内联） */
+                writePanelSize(panel, (typeof w === 'number') ? w : null, (typeof h === 'number') ? h : null);
+                persist.applyClamping();
+                persist.scheduleIfSize();
             },
             setMaximized: function (v) {
                 panel.classList.toggle('is-maximized', !!v);
-                applyClamping();
-                if (persistConfig && persistConfig.size) schedulePersistSave();
+                persist.applyClamping();
+                persist.scheduleIfSize();
             },
             setGlassMode: function (mode) {
-                glassMode = normalizeGlassMode(mode);
-                effectiveGlassMode = applyPanelGlassMode(dialog, glassMode);
-                return effectiveGlassMode;
+                return glassCtl.setMode(mode);
             },
             getGlassState: function () {
-                var reason = '';
-                if (glassMode === 'force' && effectiveGlassMode !== 'force') {
-                    reason = !browserSupportsBackdrop() ? 'backdrop-unsupported' : 'preference-blocked';
-                } else if (effectiveGlassMode === 'auto' && isDomAvailable() && document.body
-                    && document.body.classList.contains('no-blur')) {
-                    reason = 'host-no-blur';
-                }
-                return {
-                    mode: glassMode,
-                    effective: effectiveGlassMode,
-                    fastUI: !!(isDomAvailable() && document.body && document.body.classList.contains('no-blur')),
-                    browserSupports: browserSupportsBackdrop(),
-                    preferenceBlocked: glassPreferenceBlocksForce(),
-                    reason: reason,
-                };
+                return glassCtl.getState();
             },
         };
 
@@ -2860,7 +3765,7 @@
             get: function () {
                 if (!tabs.length) return null;
                 for (var i = 0; i < tabs.length; i++) {
-                    if (tabs[i].domKey === activeDom) {
+                    if (tabs[i].domKey === tabCtl.getActiveDom()) {
                         return tabs[i].key;
                     }
                 }
@@ -2951,7 +3856,7 @@
                 removed = true;
                 if (fallback) { clearTimeout(fallback); fallback = null; }
                 /* 退场监听必须摘除，否则同一条吐司反复 dismiss 会叠加监听器 */
-                try { toast.removeEventListener('animationend', onAnimEnd); } catch (err) { /* 忽略 */ }
+                try { off(toast, 'animationend', onAnimEnd); } catch (err) { /* 忽略 */ }
                 if (toast.parentNode) toast.parentNode.removeChild(toast);
                 /* 承载层保持常驻开启：一旦在这里 close()，
                    后续 showToast 会拿到一个已关闭的载体，第二条及以后的吐司全部不可见。
@@ -3061,6 +3966,101 @@
         };
     }
 
+    /* ---------------------- 诊断快照（v2.9.0 / GH-#18 B2） ---------------------- */
+    /*
+     * 下游提 issue 时最贵的一步是「你装的是哪版、状态里到底有什么」。
+     * 这里把散在各处的运行态收成一个可直接贴进 issue 的 JSON。
+     *
+     * 三条纪律：
+     * 1. **无副作用**：只读，不建 DOM、不改类名、不写存储、不触发玻璃重探；
+     * 2. **不抛错**：任何一段失败都退化为 null / 空值，诊断工具本身不该成为故障源；
+     * 3. **无 DOM 环境**（Node / SSR）返回 status:'no-dom'，而不是空对象或抛错。
+     */
+
+    /** 在已加载的样式表里找一个选择器片段（读-only，跨域表跳过）。 */
+    function hasKitStyleRule(needle) {
+        try {
+            var sheets = document.styleSheets || [];
+            for (var i = 0; i < sheets.length; i++) {
+                var rules = null;
+                try { rules = sheets[i].cssRules; } catch (e) { continue; }
+                if (!rules) continue;
+                for (var j = 0; j < rules.length; j++) {
+                    var rule = rules[j];
+                    if (!rule) continue;
+                    if (rule.selectorText && rule.selectorText.indexOf(needle) !== -1) return true;
+                    /* 支持一层 @media / @supports 包裹 */
+                    var inner = rule.cssRules;
+                    if (inner && inner.length) {
+                        for (var k = 0; k < inner.length; k++) {
+                            if (inner[k] && inner[k].selectorText && inner[k].selectorText.indexOf(needle) !== -1) return true;
+                        }
+                    }
+                }
+            }
+        } catch (e) { /* 样式表不可读就当没有 */ }
+        return false;
+    }
+
+    /** 默认适配器下已存在的布局存档键（自定义 StorageAdapter 不在其中）。 */
+    function collectPersistKeys() {
+        var keys = [];
+        try {
+            var ls = (typeof window !== 'undefined') ? window.localStorage : null;
+            if (!ls || typeof ls.key !== 'function') return keys;
+            for (var i = 0; i < ls.length; i++) {
+                var k = ls.key(i);
+                if (k && k.indexOf('nvui_state_') === 0) keys.push(k);
+            }
+        } catch (e) { /* 隐私模式 / 配额受限：拿不到就当空 */ }
+        return keys.sort();
+    }
+
+    function snapshotListenerCounts() {
+        var out = {};
+        var types = Object.keys(listenerCounts);
+        for (var i = 0; i < types.length; i++) {
+            var n = listenerCounts[types[i]];
+            if (n > 0) out[types[i]] = n;
+        }
+        return out;
+    }
+
+    function diagnostics() {
+        if (!isDomAvailable() || typeof document === 'undefined') {
+            return { status: 'no-dom', version: VERSION, assets: null };
+        }
+        var cssVersion = '';
+        var cssLoaded = false;
+        try {
+            cssVersion = String(getToken('--nvui-kit-version') || '').trim().replace(/^["']|["']$/g, '');
+            cssLoaded = !!getToken('--nvui-glass-blur');
+        } catch (e) { /* 令牌读不到就按未加载处理 */ }
+        var fallback = false;
+        try { fallback = document.documentElement.classList.contains(GLASS_FALLBACK_CLASS); } catch (e) {}
+        var hostModals = 0;
+        try { hostModals = countHostModals(); } catch (e) {}
+        return {
+            status: 'ok',
+            version: VERSION,
+            /* md5 只有发布产物 manifest.json 里才有，运行时算不出来 —— 保留键位避免下游读不到时报错 */
+            assets: {
+                tokensCss: { loaded: cssLoaded, kitVersion: cssVersion || null, md5: null },
+                componentsCss: { loaded: hasKitStyleRule('.nvui-panel'), kitVersion: null, md5: null },
+                nvuiApi: { loaded: true, kitVersion: VERSION, md5: null },
+            },
+            glass: {
+                state: (glassState && glassState.state) || 'unknown',
+                reason: (glassState && glassState.reason) || '',
+                autoFallback: fallback,
+            },
+            hostModals: hostModals,
+            escapeStackDepth: escapeStack.length,
+            persistKeys: collectPersistKeys(),
+            listenerCounts: snapshotListenerCounts(),
+        };
+    }
+
     /* ---------------------- 导出 ---------------------- */
 
     return {
@@ -3085,7 +4085,9 @@
         invalidateTokenCache: invalidateTokenCache,
         setTheme: setTheme,
         selfCheck: selfCheck,
+        diagnostics: diagnostics,
         checkCompatibility: checkCompatibility,
+        migrateStateV1toV2: migrateStateV1toV2,
         defaults: DEFAULTS,
         detectGlassSupport: detectGlassSupport,
         syncGlassFallback: syncGlassFallback,

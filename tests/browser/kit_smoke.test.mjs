@@ -22,7 +22,17 @@ import { findChrome, launchChrome, waitFor } from './_helpers/cdp.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KIT_DIR = path.resolve(HERE, '..', '..', 'src', 'client', 'vendor', 'ui-kit');
 
+// 版本号从内置副本动态读取，避免升级 ui-kit 时漏改测试里的硬编码
+const KIT_VERSION = (() => {
+  const api = fs.readFileSync(path.join(KIT_DIR, 'nvui-api.js'), 'utf-8');
+  const v = api.match(/var VERSION = '([^']+)'/)?.[1];
+  if (!v) throw new Error('无法从内置 nvui-api.js 读取 VERSION');
+  return v;
+})();
+
 function buildHtml({ withCss }) {
+  // 把内置版本注入浏览器上下文，selfCheck/compat 断言与副本版本保持同源
+  const kv = JSON.stringify(KIT_VERSION);
   return `<!doctype html>
 <html><head><meta charset="utf-8">
 ${withCss ? '<link rel="stylesheet" href="/kit/tokens.css"><link rel="stylesheet" href="/kit/components.css">' : ''}
@@ -35,9 +45,9 @@ window.addEventListener('load', function () {
     var checks = {};
     checks.version = kit && kit.version;
     checks.hasSelfCheck = !!(kit && typeof kit.selfCheck === 'function');
-    checks.selfCheck = checks.hasSelfCheck ? kit.selfCheck({ expect: '2.8.0' }) : null;
+    checks.selfCheck = checks.hasSelfCheck ? kit.selfCheck({ expect: ${kv} }) : null;
     checks.compat = kit && typeof kit.checkCompatibility === 'function'
-      ? kit.checkCompatibility({ min: '2.8.0' })
+      ? kit.checkCompatibility({ min: ${kv} })
       : null;
     checks.cssToken = kit && typeof kit.getToken === 'function'
       ? kit.getToken('--nvui-kit-version')
@@ -93,7 +103,7 @@ function startServer() {
 
 const chromeAvailable = Boolean(findChrome());
 
-test('浏览器冒烟：ui-kit 2.8.0 运行时、面板与 selfCheck 通过', { skip: !chromeAvailable }, async (t) => {
+test(`浏览器冒烟：ui-kit ${KIT_VERSION} 运行时、面板与 selfCheck 通过`, { skip: !chromeAvailable }, async (t) => {
   const { server, base } = await startServer();
   const browser = await launchChrome();
   t.after(async () => {
@@ -109,14 +119,14 @@ test('浏览器冒烟：ui-kit 2.8.0 运行时、面板与 selfCheck 通过', { 
   assert.equal(smoke.ok, true, smoke.error || '页面初始化失败');
 
   const checks = smoke.checks;
-  assert.equal(checks.version, '2.8.0', '内置 kit 版本应为 2.8.0');
-  assert.equal(checks.hasSelfCheck, true, '2.8.0 应提供 selfCheck');
+  assert.equal(checks.version, KIT_VERSION, `内置 kit 版本应为 ${KIT_VERSION}`);
+  assert.equal(checks.hasSelfCheck, true, `${KIT_VERSION} 应提供 selfCheck`);
   assert.equal(checks.selfCheck.ok, true, `selfCheck 应通过，实际 issues=${JSON.stringify(checks.selfCheck.issues)}`);
   assert.deepEqual(checks.selfCheck.issues, []);
   assert.equal(checks.compat.compatible, true);
   assert.equal(checks.panelOpen, true, 'createPanel + open 应渲染出 .nvui-panel');
-  assert.equal(checks.dataVersion, '2.8.0', '载体的 data-nvui-version 应为 2.8.0');
-  assert.match(String(checks.cssToken), /2\.8\.0/, '--nvui-kit-version 令牌应为 2.8.0');
+  assert.equal(checks.dataVersion, KIT_VERSION, `载体的 data-nvui-version 应为 ${KIT_VERSION}`);
+  assert.equal(String(checks.cssToken), KIT_VERSION, '--nvui-kit-version 令牌应与内置版本一致');
 });
 
 test('浏览器冒烟：未加载 kit CSS 时 selfCheck 报 css-not-loaded', { skip: !chromeAvailable }, async (t) => {
