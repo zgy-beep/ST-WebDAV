@@ -69,7 +69,7 @@ function startHarnessServer() {
     effectiveRemoteDirectory: 'SillyTavern_Backups',
     sharedDirectory: 'SillyTavern_Backups/_shared',
     isAdmin: true,
-    pluginVersion: '1.4.1',
+    pluginVersion: JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf-8')).version,
   };
 
   const server = http.createServer(async (req, res) => {

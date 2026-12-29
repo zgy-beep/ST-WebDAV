@@ -7,6 +7,8 @@
 
 ## [未发布]
 
+## [1.4.2] - 2026-12-29
+
 ### 修复
 - **大文件流式上传遇 3xx 重定向不可重放**：`WebDavClient.put` 支持流工厂函数并在 `BackupService` 大于 32MB 的流式上传路径接入，重定向时自动重建新流；传入一次性原始流遇重定向则明确报错而非静默损坏
 - **PROPFIND XML 实体解码**：`WebDavClient.parsePropfindXml` 改为单遍解码命名与数字 XML 实体（`&#...;` / `&#x...;`），避免 `&amp;lt;` 双重解码
@@ -196,7 +198,8 @@
 - 向上游 ui-kit 提交 issue 的规范与 Issue 模板
 - 提交信息校验脚本 `scripts/validate-commit-msg.mjs`
 
-[未发布]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.4.1...HEAD
+[未发布]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/zgy-beep/ST-WebDAV/compare/v1.2.2...v1.3.0
