@@ -368,13 +368,17 @@ export class BackupService {
       userStatus.progress = 60;
       userStatus.detail = `正在推送到 WebDAV: ${fileName} (${sizeMb} MB)...`;
 
-      // 上传至 WebDAV：小于 32MB 时使用 Buffer (保持单元测试 mock 兼容)，超大文件采用流式传输直推
+      // 上传至 WebDAV：小于 32MB 时使用 Buffer (保持单元测试 mock 兼容)，
+      // 超大文件采用可重放流工厂直推，兼容 307/302 重定向且避免一次性流失效
       if (fileSize < 32 * 1024 * 1024) {
         const payloadBuffer = await fs.promises.readFile(tempFilePath);
         await client.put(remotePath, payloadBuffer, fileSize);
       } else {
-        fileReadStream = fs.createReadStream(tempFilePath);
-        await client.put(remotePath, fileReadStream, fileSize);
+        await client.put(remotePath, () => {
+          fileReadStream?.destroy();
+          fileReadStream = fs.createReadStream(tempFilePath);
+          return fileReadStream;
+        }, fileSize);
       }
 
       // 备份包此刻已上传成功；索引与轮转属于附加步骤，失败不能掩盖主流程成功，

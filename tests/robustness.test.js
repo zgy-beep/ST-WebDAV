@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { Transform } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
+import * as fflate from 'fflate';
 
 import { BackupService } from '../src/server/BackupService.js';
 import { RestoreService } from '../src/server/RestoreService.js';
@@ -384,22 +385,38 @@ test('健壮性: parsePropfindXml 跳过完整 URL 形式的目录自身条目�
   assert.equal(items[0].name, 'ST_Backup_core_20261021_120000__a&b.zip');
 });
 
-test('健壮性: createRollbackSnapshot 可正常生成有效回滚 zip 并在出错时清理残留', async () => {
+test('健壮性: createRollbackSnapshot 可正常生成有效回滚 zip 并在流出错时清理残留', async () => {
   const fixture = createFixture();
+  const originalCreateWriteStream = fs.createWriteStream;
   try {
     const service = new RestoreService({ webDavClient: {}, configManager: {} });
     const rbPath = await service.createRollbackSnapshot(fixture.userDir);
     assert.ok(fs.existsSync(rbPath), '应成功生成回滚快照');
     assert.ok(fs.statSync(rbPath).size > 0, '回滚快照体积应大于 0');
 
-    // 当目标路径不可写（例如 backups 是普通文件而非目录）时应 reject 且不留下残留
-    const badUserDir = path.join(fixture.root, 'bad-user');
-    fs.mkdirSync(badUserDir, { recursive: true });
-    const rollbackParent = path.join(badUserDir, 'backups', '_st_webdav_rollback');
-    fs.mkdirSync(path.dirname(rollbackParent), { recursive: true });
-    fs.writeFileSync(rollbackParent, 'not-a-directory');
-    await assert.rejects(service.createRollbackSnapshot(badUserDir));
+    // 真实触发 pipeline(archive, output) 内部写入失败，验证 reject 且残留 zip 被清理
+    const failUserDir = path.join(fixture.root, 'fail-stream-user');
+    fs.mkdirSync(failUserDir, { recursive: true });
+    fs.writeFileSync(path.join(failUserDir, 'settings.json'), '{"a":1}');
+    let attemptedRollbackFile = '';
+    fs.createWriteStream = (targetPath) => {
+      attemptedRollbackFile = targetPath;
+      fs.writeFileSync(targetPath, 'partial-bytes');
+      return new Writable({
+        write(chunk, encoding, callback) {
+          callback(new Error('disk full boom'));
+        },
+      });
+    };
+
+    await assert.rejects(
+      service.createRollbackSnapshot(failUserDir),
+      /disk full boom/,
+    );
+    assert.ok(attemptedRollbackFile, '应已进入写入流阶段');
+    assert.equal(fs.existsSync(attemptedRollbackFile), false, '流失败时必须清理半成品回滚文件');
   } finally {
+    fs.createWriteStream = originalCreateWriteStream;
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
 });
@@ -468,5 +485,122 @@ test('健壮性: ConfigManager.forUser 继承全局模板时清洗非法 URL 并
     globalThis.DATA_ROOT = previousRoot;
     ConfigManager.clearInstances();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('健壮性: 全量备份大小写不敏感排除凭据及临时配置，但保留普通 .tmp 用户文件', async () => {
+  const fixture = createFixture();
+  try {
+    fs.writeFileSync(path.join(fixture.userDir, 'ST_WEBDAV_CONFIG.JSON'), '{"webdavPassword":"LEAK_UPPER"}');
+    fs.writeFileSync(path.join(fixture.userDir, 'st_webdav_config.json.tmp.12345'), '{"webdavPassword":"LEAK_TMP"}');
+    fs.writeFileSync(path.join(fixture.userDir, 'my.tmp.notes.txt'), 'keep me');
+
+    const client = createMockClient();
+    const cfg = createConfig(fixture.cfgPath);
+    const service = new BackupService({ webDavClient: client, configManager: cfg });
+    const result = await service.runBackup({
+      scope: 'full',
+      requestUser: requestUserFor(fixture.userDir),
+      configManager: cfg,
+      webDavClient: client,
+    });
+
+    const zipBuf = client.storage.get(result.remotePath);
+    assert.ok(zipBuf, '应已上传全量备份 zip');
+    const unzipped = fflate.unzipSync(new Uint8Array(zipBuf));
+    const names = Object.keys(unzipped);
+    assert.equal(
+      names.some(n => path.basename(n).toLowerCase() === 'st_webdav_config.json'),
+      false,
+      '全量备份不得包含大写变体凭据文件',
+    );
+    assert.equal(
+      names.some(n => n.includes('st_webdav_config.json.tmp.')),
+      false,
+      '全量备份不得包含临时凭据文件',
+    );
+    assert.ok(names.includes('my.tmp.notes.txt'), '含 .tmp 的普通用户文件应被保留');
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('健壮性: BackupService.removeRemoteMeta 绕过 30s 缓存不丢失远端新增条目', async () => {
+  const client = createMockClient();
+  const remoteDir = 'Contract_Backups';
+  const metaPath = `${remoteDir}/st_backups_meta.json`;
+  const service = new BackupService({ webDavClient: client, configManager: {} });
+
+  client.storage.set(metaPath, Buffer.from(JSON.stringify({
+    item1: { note: 'delete-me' },
+    item2: { note: 'keep-me' },
+  })));
+  await service.getRemoteMeta(remoteDir, client);
+
+  // 缓存未过期时模拟远端新增 item3
+  client.storage.set(metaPath, Buffer.from(JSON.stringify({
+    item1: { note: 'delete-me' },
+    item2: { note: 'keep-me' },
+    item3: { note: 'added-remotely' },
+  })));
+
+  await service.removeRemoteMeta(remoteDir, ['item1'], client);
+  const saved = JSON.parse(client.storage.get(metaPath).toString('utf-8'));
+  assert.equal(saved.item1, undefined, 'item1 应被删除');
+  assert.ok(saved.item2, 'item2 应保留');
+  assert.ok(saved.item3, '远端新增的 item3 不得被陈旧缓存覆盖');
+});
+
+test('健壮性: parsePropfindXml 单遍解码命名与数字 XML 实体且不发生双重解码', () => {
+  const client = new WebDavClient({ url: 'https://dav.example.com/dav' });
+  const xml = '<D:multistatus xmlns:D="DAV:">'
+    + '<D:response><D:href>/dav/ST_Backup_core_20261021_120000__&#x26;&#38;&amp;lt;.zip</D:href>'
+    + '<D:propstat><D:prop><D:getcontentlength>10</D:getcontentlength></D:prop></D:propstat></D:response>'
+    + '</D:multistatus>';
+  const items = client.parsePropfindXml(xml, 'https://dav.example.com/dav');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].name, 'ST_Backup_core_20261021_120000__&&&lt;.zip');
+});
+
+test('健壮性: WebDavClient.put 流工厂在 307 重定向时可重放上传，原始流明确报错', async () => {
+  let received = Buffer.alloc(0);
+  const server = http.createServer((req, res) => {
+    if (req.url === '/dav/redirect.zip') {
+      req.resume();
+      res.writeHead(307, { Location: '/dav/final.zip' });
+      res.end();
+      return;
+    }
+    if (req.url === '/dav/final.zip' && req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        received = Buffer.concat(chunks);
+        res.writeHead(201);
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/dav`;
+
+  try {
+    const client = new WebDavClient({ url: base });
+    const payload = Buffer.from('0123456789abcdef'.repeat(64));
+
+    const res = await client.put('redirect.zip', () => Readable.from([payload]), payload.length);
+    assert.equal(res.status, 201);
+    assert.deepEqual(received, payload, '重定向后流工厂应重放完整字节');
+
+    await assert.rejects(
+      client.put('redirect.zip', Readable.from([payload]), payload.length),
+      /不可重放/,
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
   }
 });

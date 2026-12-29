@@ -1,5 +1,20 @@
 import { validateHttpUrl } from './UrlGuard.js';
 
+const XML_NAMED_ENTITIES = { lt: '<', gt: '>', quot: '"', apos: '\'', amp: '&' };
+
+/**
+ * 单遍解码标准 XML 命名与数字实体（避免 &amp;lt; 等双重解码）
+ * @param {string} str
+ * @returns {string}
+ */
+function decodeXmlEntities(str) {
+  return String(str || '').replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(lt|gt|quot|apos|amp));/g, (m, hex, dec, named) => {
+    if (named) return XML_NAMED_ENTITIES[named];
+    const code = hex ? parseInt(hex, 16) : parseInt(dec, 10);
+    return Number.isFinite(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : m;
+  });
+}
+
 /** 挂在 Response 上的「释放响应超时定时器」句柄（仅内部使用，不参与序列化） */
 const RESPONSE_TIMEOUT_RELEASE = Symbol('stWebdavResponseTimeoutRelease');
 
@@ -157,6 +172,7 @@ export class WebDavClient {
       baseOrigin = null;
     }
     let sendAuth = true;
+    const { bodyFactory, ...baseFetchOptions } = options;
 
     while (true) {
       const controller = new AbortController();
@@ -167,24 +183,34 @@ export class WebDavClient {
       if (typeof timer.unref === 'function') timer.unref();
 
       // 跨源跳转后不再附带认证头
-      const requestHeaders = { ...options.headers };
+      const requestHeaders = { ...baseFetchOptions.headers };
       if (sendAuth) {
         Object.assign(requestHeaders, this.getAuthHeaders());
       }
 
+      // 若提供 bodyFactory，每次跳转重建新流，避免一次性 ReadStream 重定向失败
+      const attemptBody = typeof bodyFactory === 'function' ? bodyFactory() : baseFetchOptions.body;
+      const attemptOptions = {
+        ...baseFetchOptions,
+        redirect: 'manual',
+        headers: requestHeaders,
+        signal: controller.signal,
+      };
+      if (attemptBody !== undefined) {
+        attemptOptions.body = attemptBody;
+      }
+
       let resp;
       try {
-        resp = await fetch(currentUrl, {
-          ...options,
-          redirect: 'manual',
-          headers: requestHeaders,
-          signal: controller.signal,
-        });
+        resp = await fetch(currentUrl, attemptOptions);
         Object.defineProperty(resp, RESPONSE_TIMEOUT_RELEASE, {
           value: () => clearTimeout(timer), configurable: true,
         });
       } catch (err) {
         clearTimeout(timer);
+        if (typeof bodyFactory === 'function') {
+          try { attemptBody?.destroy?.(); } catch {}
+        }
         if (err.name === 'AbortError' || err.message?.includes('aborted')) {
           throw new Error(`WebDAV 请求超时 (超过 ${timeout}ms)，请检查网络状况或服务端防火墙`);
         }
@@ -204,6 +230,16 @@ export class WebDavClient {
       if (resp.status >= 300 && resp.status < 400 && resp.headers.get('location')) {
         // 重定向响应体无需读取，释放定时器与连接后再进入下一跳
         discardResponse(resp);
+        if (typeof bodyFactory === 'function') {
+          try { attemptBody?.destroy?.(); } catch {}
+        } else if (
+          attemptBody != null
+          && typeof attemptBody !== 'string'
+          && !Buffer.isBuffer(attemptBody)
+          && !(attemptBody instanceof Uint8Array)
+        ) {
+          throw new Error('WebDAV 重定向期间流式请求体不可重放，已中止请求');
+        }
         if (redirects >= WebDavClient.MAX_REDIRECTS) {
           throw new Error(`WebDAV 重定向次数过多 (超过 ${WebDavClient.MAX_REDIRECTS} 次)，已中止请求`);
         }
@@ -365,9 +401,10 @@ export class WebDavClient {
 
   /**
    * 流式或整块上传文件至 WebDAV (PUT)
-   * 支持 Buffer 与 Stream，自动设定 Content-Length 防止部分 WebDAV 拒绝 chunked
+   * 支持 Buffer、Stream 或返回新 Stream 的工厂函数（用于 3xx 重定向可重放上传），
+   * 自动设定 Content-Length 防止部分 WebDAV 拒绝 chunked
    * @param {string} relPath 相对路径
-   * @param {ReadableStream|Buffer} body 流或 Buffer
+   * @param {ReadableStream|Buffer|(() => import('node:stream').Readable)} body 流、Buffer 或流工厂函数
    * @param {number} [contentLength] 内容长度字节（如果已知）
    */
   async put(relPath, body, contentLength = null) {
@@ -386,9 +423,13 @@ export class WebDavClient {
     const fetchOptions = {
       method: 'PUT',
       headers,
-      body,
       duplex: 'half',
     };
+    if (typeof body === 'function') {
+      fetchOptions.bodyFactory = body;
+    } else {
+      fetchOptions.body = body;
+    }
 
     const baseTimeout = Number(this.timeoutMs) || 15000;
     const uploadTimeout = Math.max(baseTimeout * 4, 60000);
@@ -583,12 +624,7 @@ export class WebDavClient {
       const hrefMatch = block.match(/<(?:\w+:)?href[^>]*>([\s\S]*?)<\/(?:\w+:)?href>/i);
       if (!hrefMatch) continue;
 
-      const href = hrefMatch[1].trim()
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, '\'');
+      const href = decodeXmlEntities(hrefMatch[1].trim());
 
       let hrefPath = href;
       if (/^https?:\/\//i.test(href)) {
