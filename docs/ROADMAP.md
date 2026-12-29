@@ -10,7 +10,7 @@
 | 项 | 值 |
 |---|---|
 | 最新版本 | **v1.4.1**（2026-12-29） |
-| 自动化测试 | 90 项单元/契约/健壮性测试 + 2 项浏览器冒烟（CI 均执行） |
+| 自动化测试 | 94 项单元/契约/健壮性测试 + 3 项浏览器冒烟/集成测试（CI 均执行） |
 | CI | `npm test` + `npm run test:browser`（push / PR 到 `main`） |
 | 内置 ui-kit | v3.1.0（运行时 `selfCheck` 已接入并在「服务设置 → 运行时诊断」展示） |
 | 最近一次实机验收 | 2026-10-27：真实 ST 1.19.0（v1.4.0 运行时诊断 5 行断言 + 重新检测）、真实 WebDAV（自建 WsgiDAV）、隔离 harness、4 套本地真实实现协议矩阵、COPY 拦截代理降级矩阵 |
@@ -47,8 +47,8 @@
     `nvui-glass-fallback`、97% 近不透明、对比度 13.72/12.47。**接受风险**并保留依据。
 - **BLOCKED（外部条件）**：坚果云 / Alist / 群晖 NAS / Nextcloud / InfiniCLOUD 五家商用服务端
   —— 无测试账号；已用 4 套本地真实实现（WsgiDAV / rclone / dufs / webdav-server）替代协议覆盖。
-- **未覆盖**：本地 vendored ui-kit 加载分支（宿主已复用 2.8.0，未触发该分支；
-  `tests/browser` 已验证 vendored 资产本身可在浏览器运行）。
+- **已覆盖（独立环境）**：本地 `vendored` ui-kit 加载分支已由 `tests/browser/client_panel.test.mjs`
+  在无宿主 kit 的真实 headless Chrome 中验证（诊断显示「内置本地副本」、自检 `通过（无问题）`）。
 
 ## v1.4.0 已收口
 

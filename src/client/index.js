@@ -1885,7 +1885,12 @@
       }
     });
 
-    loadSettingsForm();
+    // initUI 已预取过 /config 时直接回填表单，避免首次打开面板发出重复请求
+    if (currentConfig && Object.keys(currentConfig).length > 0) {
+      populateSettingsForm(currentConfig);
+    } else {
+      loadSettingsForm();
+    }
   }
 
   // 动态更新 Accordion 摘要信息
@@ -1917,7 +1922,56 @@
     }
   }
 
-  // 回填设置表单
+  // 使用已有配置对象填充设置表单（供首屏复用与拉取回填共用）
+  function populateSettingsForm(cfg) {
+    const pane = getTabPane('settings');
+    if (!pane || !cfg) return;
+
+    const setVal = (id, val) => {
+      const el = pane.querySelector(`#${id}`);
+      if (el) el.value = val !== undefined && val !== null ? val : '';
+    };
+    const setCheck = (id, val) => {
+      const el = pane.querySelector(`#${id}`);
+      if (el) el.checked = !!val;
+    };
+
+    setVal('cfg-url', cfg.webdavUrl);
+    setVal('cfg-username', cfg.webdavUsername);
+    setVal('cfg-password', cfg.webdavPassword);
+    setVal('cfg-remotedir', cfg.remoteDirectory || 'SillyTavern_Backups');
+    setCheck('cfg-isolate-user', cfg.isolateUserDirectory !== false);
+    setVal('cfg-timeout', cfg.timeoutMs || 15000);
+    setCheck('cfg-auto-enabled', cfg.autoBackupEnabled);
+    setVal('cfg-auto-interval', cfg.autoBackupIntervalHours || 24);
+    setVal('cfg-retention', cfg.retentionCount ?? 10);
+    setVal('cfg-cdn-base', cfg.cdnBase || DEFAULT_CDN);
+
+    updateSettingsSummaries(cfg);
+
+    // 显示插件版本与 UI Kit 版本（排障时需要确认实际生效的版本）
+    const versionHint = pane.querySelector('#st-webdav-version-hint');
+    if (versionHint) {
+      const pluginVer = resolvePluginVersion(cfg);
+      const kitVer = (NVUI && NVUI.version) ? `v${NVUI.version}` : '未知';
+      versionHint.innerHTML = `<i class="fa-solid fa-circle-info" aria-hidden="true"></i> 插件版本 <code>${escapeHtml(pluginVer)}</code> · UI Kit 版本 <code>${escapeHtml(kitVer)}</code>`;
+    }
+    const kitSummary = pane.querySelector('#st-webdav-uikit-sum');
+    if (kitSummary) {
+      kitSummary.textContent = (NVUI && NVUI.version) ? `UI Kit v${NVUI.version}` : '本地 Vendored / CDN';
+    }
+
+    const userHint = pane.querySelector('#cfg-user-dir-hint');
+    if (userHint && cfg.currentUser) {
+      if (cfg.currentUser.isMultiUser) {
+        userHint.innerHTML = `<i class="fa-solid fa-user-shield" aria-hidden="true"></i> 多用户环境：当前账号「<b>${escapeHtml(cfg.currentUser.displayName || cfg.currentUser.handle)}</b>」，实际远端工作路径为：<code>${escapeHtml(cfg.effectiveRemoteDirectory || '')}</code>`;
+      } else {
+        userHint.innerHTML = `<i class="fa-solid fa-user" aria-hidden="true"></i> 当前运行在单用户模式，远端工作路径为：<code>${escapeHtml(cfg.effectiveRemoteDirectory || cfg.remoteDirectory || 'SillyTavern_Backups')}</code>`;
+      }
+    }
+  }
+
+  // 拉取最新配置并回填设置表单
   async function loadSettingsForm() {
     const pane = getTabPane('settings');
     if (!pane) return;
@@ -1925,49 +1979,7 @@
     try {
       const cfg = await apiCall('/config');
       currentConfig = cfg;
-
-      const setVal = (id, val) => {
-        const el = pane.querySelector(`#${id}`);
-        if (el) el.value = val !== undefined && val !== null ? val : '';
-      };
-      const setCheck = (id, val) => {
-        const el = pane.querySelector(`#${id}`);
-        if (el) el.checked = !!val;
-      };
-
-      setVal('cfg-url', cfg.webdavUrl);
-      setVal('cfg-username', cfg.webdavUsername);
-      setVal('cfg-password', cfg.webdavPassword);
-      setVal('cfg-remotedir', cfg.remoteDirectory || 'SillyTavern_Backups');
-      setCheck('cfg-isolate-user', cfg.isolateUserDirectory !== false);
-      setVal('cfg-timeout', cfg.timeoutMs || 15000);
-      setCheck('cfg-auto-enabled', cfg.autoBackupEnabled);
-      setVal('cfg-auto-interval', cfg.autoBackupIntervalHours || 24);
-      setVal('cfg-retention', cfg.retentionCount ?? 10);
-      setVal('cfg-cdn-base', cfg.cdnBase || DEFAULT_CDN);
-
-      updateSettingsSummaries(cfg);
-
-      // 显示插件版本与 UI Kit 版本（排障时需要确认实际生效的版本）
-      const versionHint = pane.querySelector('#st-webdav-version-hint');
-      if (versionHint) {
-        const pluginVer = resolvePluginVersion(cfg);
-        const kitVer = (NVUI && NVUI.version) ? `v${NVUI.version}` : '未知';
-        versionHint.innerHTML = `<i class="fa-solid fa-circle-info" aria-hidden="true"></i> 插件版本 <code>${escapeHtml(pluginVer)}</code> · UI Kit 版本 <code>${escapeHtml(kitVer)}</code>`;
-      }
-      const kitSummary = pane.querySelector('#st-webdav-uikit-sum');
-      if (kitSummary) {
-        kitSummary.textContent = (NVUI && NVUI.version) ? `UI Kit v${NVUI.version}` : '本地 Vendored / CDN';
-      }
-
-      const userHint = pane.querySelector('#cfg-user-dir-hint');
-      if (userHint && cfg.currentUser) {
-        if (cfg.currentUser.isMultiUser) {
-          userHint.innerHTML = `<i class="fa-solid fa-user-shield" aria-hidden="true"></i> 多用户环境：当前账号「<b>${escapeHtml(cfg.currentUser.displayName || cfg.currentUser.handle)}</b>」，实际远端工作路径为：<code>${escapeHtml(cfg.effectiveRemoteDirectory || '')}</code>`;
-        } else {
-          userHint.innerHTML = `<i class="fa-solid fa-user" aria-hidden="true"></i> 当前运行在单用户模式，远端工作路径为：<code>${escapeHtml(cfg.effectiveRemoteDirectory || cfg.remoteDirectory || 'SillyTavern_Backups')}</code>`;
-        }
-      }
+      populateSettingsForm(cfg);
     } catch (err) {
       // 404 的可操作提示（enableServerPlugins）不能被固定文案吞掉
       toast(`配置加载失败：${err.message || '请稍后重试'}`, 'warn');

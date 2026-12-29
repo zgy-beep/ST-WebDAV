@@ -7,6 +7,15 @@
 
 ## [未发布]
 
+### 修复
+- **大文件流式上传遇 3xx 重定向不可重放**：`WebDavClient.put` 支持流工厂函数并在 `BackupService` 大于 32MB 的流式上传路径接入，重定向时自动重建新流；传入一次性原始流遇重定向则明确报错而非静默损坏
+- **PROPFIND XML 实体解码**：`WebDavClient.parsePropfindXml` 改为单遍解码命名与数字 XML 实体（`&#...;` / `&#x...;`），避免 `&amp;lt;` 双重解码
+- **首次打开面板重复请求 `/config`**：`buildSettingsTab` 复用 `initUI` 已预取的配置对象，消除首开时的冗余请求
+
+### 内部
+- 补齐 `tests/robustness.test.js` 回归覆盖（真实触发 `pipeline` 写入失败清理、全量模式大小写不敏感凭据排除与 `.tmp` 保留、`removeRemoteMeta` 绕过缓存、XML 数字实体与单遍解码、流工厂 307 重定向重放；单元测试 90 → 94）
+- 新增 `tests/browser/client_panel.test.mjs` 浏览器集成冒烟（覆盖无宿主 kit 时的本地 `vendored` 加载分支、首开单次 `/config`、键盘方向键切页同步、`retentionCount=0` 保存与单告警吐司；浏览器测试 2 → 3）
+
 ## [1.4.1] - 2026-12-29
 
 ### 修复
