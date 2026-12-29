@@ -116,12 +116,11 @@ export class RestoreService {
     const output = fs.createWriteStream(rollbackFile);
     const archive = archiver('zip', { zlib: { level: 4 } });
 
-    // archiver 是流对象，必须监听 error，否则异常会变成 uncaughtException 崩掉主进程
-    archive.on('error', (err) => {
-      console.error('[ST-WebDAV] 回滚快照打包失败:', err.message);
-      output.destroy(err);
-    });
-    archive.pipe(output);
+    // 必须使用 pipeline 统一接管 archive 与 output 的错误和完成状态：
+    // 裸 pipe + 后置 output.on('close') 存在两个风险：
+    //   1) output 在 finalize 完成前出错会因缺少 error 监听器而崩进程；
+    //   2) output 在 finalize resolve 前提前 close 会导致 Promise 永久挂起。
+    const writePromise = pipeline(archive, output);
 
     // 重点保护 settings.json, secrets.json 与当前主要配置
     const criticalFiles = ['settings.json', 'secrets.json'];
@@ -136,11 +135,15 @@ export class RestoreService {
       if (fs.existsSync(dp)) archive.directory(dp, d);
     }
 
-    await archive.finalize();
-    await new Promise((resolve, reject) => {
-      output.on('close', resolve);
-      output.on('error', reject);
-    });
+    try {
+      const finalizePromise = archive.finalize();
+      await Promise.all([finalizePromise, writePromise]);
+    } catch (err) {
+      try {
+        if (fs.existsSync(rollbackFile)) await fs.promises.unlink(rollbackFile);
+      } catch {}
+      throw err;
+    }
 
     await this.pruneRollbackSnapshots(rollbackDir);
 

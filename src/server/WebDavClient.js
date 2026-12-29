@@ -579,16 +579,29 @@ export class WebDavClient {
     while ((match = responseRegex.exec(xmlText)) !== null) {
       const block = match[1];
 
-      // 提取 href
+      // 提取 href（兼容完整 URL 与相对路径，及常见 XML 实体）
       const hrefMatch = block.match(/<(?:\w+:)?href[^>]*>([\s\S]*?)<\/(?:\w+:)?href>/i);
       if (!hrefMatch) continue;
 
-      let href = hrefMatch[1].trim();
+      const href = hrefMatch[1].trim()
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, '\'');
+
+      let hrefPath = href;
+      if (/^https?:\/\//i.test(href)) {
+        try {
+          hrefPath = new URL(href).pathname;
+        } catch {}
+      }
+
       let decodedHref = '';
       try {
-        decodedHref = decodeURIComponent(href);
+        decodedHref = decodeURIComponent(hrefPath);
       } catch {
-        decodedHref = href;
+        decodedHref = hrefPath;
       }
 
       // 如果 href 是当前查询的目录自身，则跳过

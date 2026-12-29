@@ -19,7 +19,8 @@
  * @returns {boolean}
  */
 export function isBlockedMetadataHost(rawHost) {
-  const cleanHost = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '');
+  // 剥离 IPv6 方括号与 FQDN 尾部根点（如 metadata.google.internal.）
+  const cleanHost = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 
   // IPv4-mapped IPv6 (::ffff:169.254.169.254) 会被 URL 解析器归一化为
   // ::ffff:a9fe:a9fe 这类十六进制形式，必须显式识别前缀

@@ -15,10 +15,12 @@ export class SchedulerService {
     this.timer = null;
     this.initTimeout = null;
     this.running = false;
+    this.stopped = false;
     this.checkIntervalMs = 30 * 60 * 1000; // 每 30 分钟检查一次是否满足备份间隔
   }
 
   start() {
+    this.stopped = false;
     if (this.timer) return;
     this.timer = setInterval(() => this.checkAndRun(), this.checkIntervalMs);
     if (typeof this.timer.unref === 'function') {
@@ -36,6 +38,7 @@ export class SchedulerService {
   }
 
   stop() {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -84,6 +87,7 @@ export class SchedulerService {
       }
 
       for (const targetUser of targets) {
+        if (this.stopped) break;
         await this.checkAndRunForUser(targetUser);
       }
     } catch (err) {

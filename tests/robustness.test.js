@@ -7,11 +7,15 @@ import http from 'node:http';
 import { Transform } from 'node:stream';
 
 import { BackupService } from '../src/server/BackupService.js';
+import { RestoreService } from '../src/server/RestoreService.js';
 import { WebDavClient } from '../src/server/WebDavClient.js';
 import { SharedService } from '../src/server/SharedService.js';
 import { SchedulerService } from '../src/server/SchedulerService.js';
 import { ConfigManager } from '../src/server/ConfigManager.js';
 import { CryptoHelper } from '../src/server/CryptoHelper.js';
+import { validateHttpUrl } from '../src/server/UrlGuard.js';
+import { sanitizeBackupFileName } from '../src/server/PathGuard.js';
+import { getUserInfo } from '../src/server/UserHelper.js';
 
 /**
  * 2026-11-13 全量审查的回归集合
@@ -295,4 +299,174 @@ test('健壮性: 共享区删除失败时不得移除索引条目', async () => 
     /delete boom/,
   );
   assert.deepEqual(JSON.parse(client.storage.get(metaPath).toString()), meta);
+});
+
+test('健壮性: UrlGuard 拦截带尾部根点(FQDN)的云元数据域名', () => {
+  assert.throws(
+    () => validateHttpUrl('http://metadata.google.internal./computeMetadata/v1/'),
+    /SSRF 安全拦截/,
+  );
+  assert.throws(
+    () => validateHttpUrl('http://instance-data./latest/meta-data/'),
+    /SSRF 安全拦截/,
+  );
+});
+
+test('健壮性: 备注与用户句柄含连续点号时生成的备份文件名可通过 PathGuard 校验', async () => {
+  const fixture = createFixture();
+  try {
+    const client = createMockClient();
+    const cfg = createConfig(fixture.cfgPath);
+    const service = new BackupService({ webDavClient: client, configManager: cfg });
+    const info = getUserInfo({ handle: 'alice..bob', directories: { root: fixture.userDir } });
+    assert.equal(info.handle.includes('..'), false, 'handle 不得保留连续点号');
+
+    const result = await service.runBackup({
+      scope: 'core',
+      note: '测试..备注...',
+      requestUser: { handle: 'alice..bob', directories: { root: fixture.userDir } },
+      configManager: cfg,
+      webDavClient: client,
+    });
+    assert.equal(result.fileName.includes('..'), false, '文件名不得包含 ..');
+    assert.equal(sanitizeBackupFileName(result.fileName), result.fileName);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('健壮性: retentionCount 为 0 时表示不限制，不得删除任何历史备份', async () => {
+  const client = createMockClient();
+  const files = ['20261001', '20261002', '20261003'].map(day => ({
+    name: `ST_Backup_alice_core_${day}_120000.zip`, isDirectory: false, lastModified: '', size: 1,
+  }));
+  client.setList(files);
+  const cfg = { get: (k) => (k === 'retentionCount' ? 0 : undefined) };
+  const service = new BackupService({ webDavClient: client, configManager: cfg });
+
+  await service.rotateBackups('Contract_Backups', client, cfg, {
+    handle: 'alice', isolate: false,
+  });
+
+  assert.deepEqual(client.deletes, [], 'retentionCount=0 时不得触发任何删除');
+});
+
+test('健壮性: BackupService 写入远端索引时绕过 30s 缓存避免覆盖远端新增条目', async () => {
+  const client = createMockClient();
+  const remoteDir = 'Contract_Backups';
+  const metaPath = `${remoteDir}/st_backups_meta.json`;
+  const service = new BackupService({ webDavClient: client, configManager: {} });
+
+  // 先预热缓存（仅含 item1）
+  client.storage.set(metaPath, Buffer.from(JSON.stringify({ item1: { note: 'old' } })));
+  await service.getRemoteMeta(remoteDir, client);
+
+  // 模拟外部进程/他端写入了 item2，而本地 metaCache 仍在 30s 有效期内
+  client.storage.set(metaPath, Buffer.from(JSON.stringify({
+    item1: { note: 'old' },
+    item2: { note: 'from-other-client' },
+  })));
+
+  await service.saveRemoteMeta(remoteDir, 'item3', { note: 'new' }, client);
+  const saved = JSON.parse(client.storage.get(metaPath).toString('utf-8'));
+  assert.ok(saved.item2, '写操作必须保留远端已有的 item2，不得被陈旧缓存覆盖');
+  assert.ok(saved.item3, '新条目 item3 必须写入成功');
+});
+
+test('健壮性: parsePropfindXml 跳过完整 URL 形式的目录自身条目并解码实体', () => {
+  const client = new WebDavClient({ url: 'https://dav.example.com/dav' });
+  const xml = '<D:multistatus xmlns:D="DAV:">'
+    + '<D:response><D:href>https://dav.example.com/dav/Backups/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>'
+    + '<D:response><D:href>https://dav.example.com/dav/Backups/ST_Backup_core_20261021_120000__a&amp;b.zip</D:href><D:propstat><D:prop><D:getcontentlength>42</D:getcontentlength></D:prop></D:propstat></D:response>'
+    + '</D:multistatus>';
+  const items = client.parsePropfindXml(xml, 'https://dav.example.com/dav/Backups');
+  assert.equal(items.length, 1, '完整 URL 形式的目录自身条目应被跳过');
+  assert.equal(items[0].name, 'ST_Backup_core_20261021_120000__a&b.zip');
+});
+
+test('健壮性: createRollbackSnapshot 可正常生成有效回滚 zip 并在出错时清理残留', async () => {
+  const fixture = createFixture();
+  try {
+    const service = new RestoreService({ webDavClient: {}, configManager: {} });
+    const rbPath = await service.createRollbackSnapshot(fixture.userDir);
+    assert.ok(fs.existsSync(rbPath), '应成功生成回滚快照');
+    assert.ok(fs.statSync(rbPath).size > 0, '回滚快照体积应大于 0');
+
+    // 当目标路径不可写（例如 backups 是普通文件而非目录）时应 reject 且不留下残留
+    const badUserDir = path.join(fixture.root, 'bad-user');
+    fs.mkdirSync(badUserDir, { recursive: true });
+    const rollbackParent = path.join(badUserDir, 'backups', '_st_webdav_rollback');
+    fs.mkdirSync(path.dirname(rollbackParent), { recursive: true });
+    fs.writeFileSync(rollbackParent, 'not-a-directory');
+    await assert.rejects(service.createRollbackSnapshot(badUserDir));
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('健壮性: SchedulerService.stop() 中止正在遍历多用户的巡检循环', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-webdav-sched-stop-'));
+  const previousRoot = globalThis.DATA_ROOT;
+  for (const user of ['alice', 'bob']) {
+    const dir = path.join(root, '_users', user);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'st_webdav_config.json'), JSON.stringify({
+      webdavUrl: 'https://dav.example.com/dav',
+      autoBackupEnabled: true,
+      autoBackupIntervalHours: 1,
+    }));
+  }
+  globalThis.DATA_ROOT = root;
+  ConfigManager.clearInstances();
+
+  const calls = [];
+  let scheduler;
+  scheduler = new SchedulerService({
+    backupService: {
+      runBackup: async (options) => {
+        calls.push(options.requestUser.handle);
+        scheduler.stop();
+        return { success: true };
+      },
+    },
+    configManager: {},
+  });
+
+  try {
+    scheduler.start();
+    await scheduler.checkAndRun();
+    assert.equal(calls.length, 1, 'stop() 后不得继续发起后续用户的定时备份');
+  } finally {
+    scheduler.stop();
+    globalThis.DATA_ROOT = previousRoot;
+    ConfigManager.clearInstances();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('健壮性: ConfigManager.forUser 继承全局模板时清洗非法 URL 并剔除尝试时间', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-webdav-tmpl-'));
+  const previousRoot = globalThis.DATA_ROOT;
+  const aliceDir = path.join(root, '_users', 'alice');
+  fs.mkdirSync(aliceDir, { recursive: true });
+  fs.writeFileSync(path.join(root, 'st_webdav_config.json'), JSON.stringify({
+    webdavUrl: 'http://metadata.google.internal./',
+    webdavPassword: 'SECRET',
+    lastBackupAttemptTime: '2026-01-01T00:00:00.000Z',
+    retentionCount: 7,
+  }));
+  globalThis.DATA_ROOT = root;
+  ConfigManager.clearInstances();
+
+  try {
+    const cfg = ConfigManager.forUser({ handle: 'alice', directories: { root: aliceDir } });
+    assert.equal(cfg.get('webdavUrl'), '', '非法 URL 应在继承时被置空');
+    assert.equal(cfg.get('webdavPassword'), '', '凭据不得被继承');
+    assert.equal(cfg.get('lastBackupAttemptTime'), null, '尝试时间不得被继承');
+    assert.equal(cfg.get('retentionCount'), 7, '合法策略字段应正常继承');
+  } finally {
+    globalThis.DATA_ROOT = previousRoot;
+    ConfigManager.clearInstances();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

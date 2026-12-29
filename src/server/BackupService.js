@@ -205,8 +205,13 @@ export class BackupService {
       const ext = encrypt ? '.enc.zip' : '.zip';
 
       const cleanNote = String(note || '').trim().slice(0, 200);
+      // 折叠连续点号 ".."，避免备注进入文件名后被 PathGuard 视为路径穿越而无法还原/删除
       const noteSlug = cleanNote
-        ? cleanNote.replace(/[/\\:*?"<>|#%&{}\\<>*?/$!'":@+`|=]/g, '_').replace(/\s+/g, '_').slice(0, 30)
+        ? cleanNote
+          .replace(/[/\\:*?"<>|#%&{}\\<>*?/$!'":@+`|=]/g, '_')
+          .replace(/\.{2,}/g, '_')
+          .replace(/\s+/g, '_')
+          .slice(0, 30)
         : '';
       const userPrefix = (userInfo.isMultiUser && userInfo.handle) ? `${userInfo.handle}_` : '';
       const fileName = `ST_Backup_${userPrefix}${scope}_${timeStr}${noteSlug ? '__' + noteSlug : ''}${ext}`;
@@ -332,9 +337,10 @@ export class BackupService {
             'thumbnails/**',
             '**/node_modules/**',
             '**/.git/**',
-            '**/*.tmp*',
+            '**/st_webdav_config.json.tmp.*',
             LOCAL_CONFIG_FILE,
             `**/${LOCAL_CONFIG_FILE}`,
+            '**/[sS][tT]_[wW][eE][bB][dD][aA][vV]_[cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN]',
           ],
         });
       }
@@ -484,7 +490,12 @@ export class BackupService {
   async rotateBackups(remoteDir, client = null, cfg = null, options = {}) {
     const activeCfg = cfg || this.configManager;
     const activeClient = client || this.webDavClient;
-    const retentionCount = Number(activeCfg.get('retentionCount')) || 10;
+    const rawRetention = activeCfg.get('retentionCount');
+    const parsedRetention = Number(rawRetention);
+    // 0 表示不限制保留份数；不可用 `|| 10` 兜底，否则 0 会被误覆写为 10
+    const retentionCount = (rawRetention !== undefined && rawRetention !== null && rawRetention !== '' && Number.isFinite(parsedRetention))
+      ? parsedRetention
+      : 10;
     if (retentionCount <= 0) return; // 0 表示不限制
 
     const handle = options.handle || 'default-user';
@@ -535,12 +546,16 @@ export class BackupService {
    * 读取远端元数据索引字典 (附带 30 秒缓存)
    * @param {string} remoteDir
    * @param {import('./WebDavClient.js').WebDavClient} [client]
+   * @param {object} [options]
+   * @param {boolean} [options.force] 强制绕过缓存读取远端最新值
    * @returns {Promise<Record<string, any>>}
    */
-  async getRemoteMeta(remoteDir, client = null) {
-    const cached = this.metaCache.get(remoteDir);
-    if (cached && (Date.now() - cached.timestamp < 30000)) {
-      return { ...cached.data };
+  async getRemoteMeta(remoteDir, client = null, options = {}) {
+    if (!options.force) {
+      const cached = this.metaCache.get(remoteDir);
+      if (cached && (Date.now() - cached.timestamp < 30000)) {
+        return { ...cached.data };
+      }
     }
 
     try {
@@ -593,7 +608,8 @@ export class BackupService {
     return this.withMetaLock(remoteDir, async () => {
       const activeClient = client || this.webDavClient;
       const metaPath = `${remoteDir}/${REMOTE_META_FILE}`;
-      const existing = await this.getRemoteMeta(remoteDir, activeClient);
+      // 写操作必须绕过 30s 缓存读取远端最新索引，避免并发或外部更新丢失
+      const existing = await this.getRemoteMeta(remoteDir, activeClient, { force: true });
       existing[fileName] = metaEntry;
       const content = Buffer.from(JSON.stringify(existing, null, 2), 'utf-8');
       await activeClient.put(metaPath, content, content.length);
@@ -612,7 +628,8 @@ export class BackupService {
     return this.withMetaLock(remoteDir, async () => {
       const activeClient = client || this.webDavClient;
       const metaPath = `${remoteDir}/${REMOTE_META_FILE}`;
-      const existing = await this.getRemoteMeta(remoteDir, activeClient);
+      // 写操作必须绕过 30s 缓存读取远端最新索引，避免并发或外部更新丢失
+      const existing = await this.getRemoteMeta(remoteDir, activeClient, { force: true });
       let changed = false;
       for (const name of fileNames) {
         if (existing[name]) {

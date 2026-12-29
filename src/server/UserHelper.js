@@ -60,7 +60,11 @@ export function getUserInfo(requestUser = null) {
     }
   }
 
-  const handle = String(rawHandle || 'default-user').replace(/[/\\:*?"<>|#%&{}\\<>*?/$!'":@+`|=]/g, '_').trim();
+  // 同步折叠连续点号 "..", 防止 handle 进入备份文件名后被 PathGuard 拒绝
+  const handle = String(rawHandle || 'default-user')
+    .replace(/[/\\:*?"<>|#%&{}\\<>*?/$!'":@+`|=]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .trim();
   // displayName 依次取：profile.name → name → displayName → handle
   const displayName = requestUser?.profile?.name
     || requestUser?.name

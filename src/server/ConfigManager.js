@@ -16,7 +16,25 @@ const TEMPLATE_EXCLUDED_KEYS = new Set([
   'encryptionPassword',
   'lastBackupTime',
   'lastBackupStatus',
+  'lastBackupAttemptTime',
 ]);
+
+/**
+ * 校验并清洗配置中的 URL 字段，防止非法地址在运行期抛错导致锁泄漏
+ * @param {Record<string, any>} config
+ */
+function sanitizeConfigUrls(config) {
+  for (const key of ['webdavUrl', 'cdnBase']) {
+    const value = config[key];
+    if (!value) continue;
+    try {
+      config[key] = validateHttpUrl(String(value), { label: key === 'webdavUrl' ? 'WebDAV 地址' : 'CDN 地址' });
+    } catch (err) {
+      console.warn(`[ST-WebDAV] 配置文件中的 ${key} 无效，已忽略: ${err.message}`);
+      config[key] = '';
+    }
+  }
+}
 
 const DEFAULT_CONFIG = {
   webdavUrl: '',
@@ -70,13 +88,16 @@ export class ConfigManager {
         try {
           const globalRaw = fs.readFileSync(globalConfigPath, 'utf-8');
           const globalParsed = JSON.parse(globalRaw);
-          // 只继承 URL / 目录 / 策略类字段，剔除凭据与运行时状态
+          // 只继承白名单内的 URL / 目录 / 策略类字段，剔除凭据与运行时状态
+          const allowedKeys = Object.keys(DEFAULT_CONFIG);
           const inherited = {};
           for (const [key, value] of Object.entries(globalParsed)) {
-            if (TEMPLATE_EXCLUDED_KEYS.has(key)) continue;
+            if (TEMPLATE_EXCLUDED_KEYS.has(key) || !allowedKeys.includes(key)) continue;
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
             inherited[key] = value;
           }
           mgr.config = { ...DEFAULT_CONFIG, ...inherited };
+          sanitizeConfigUrls(mgr.config);
         } catch {}
       }
 
@@ -110,16 +131,7 @@ export class ConfigManager {
 
         // 对磁盘上的 URL 做一次安全校验：非法 URL 若被直接使用，
         // 会在 updateConfig 时抛错并让该账号的任务锁泄漏
-        for (const key of ['webdavUrl', 'cdnBase']) {
-          const value = this.config[key];
-          if (!value) continue;
-          try {
-            this.config[key] = validateHttpUrl(String(value), { label: key === 'webdavUrl' ? 'WebDAV 地址' : 'CDN 地址' });
-          } catch (err) {
-            console.warn(`[ST-WebDAV] 配置文件中的 ${key} 无效，已忽略: ${err.message}`);
-            this.config[key] = '';
-          }
-        }
+        sanitizeConfigUrls(this.config);
       }
     } catch (err) {
       console.warn('[ST-WebDAV] 读取配置文件失败，使用默认配置:', err.message);
