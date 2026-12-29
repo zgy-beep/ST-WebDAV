@@ -28,7 +28,7 @@
    * 早期版本这里直接硬编码 'v1.0.0'，导致升级到 v1.1.0 时面板标题旁的
    * 版本徽章仍显示旧版本号（版本号漂移）。
    */
-  const PLUGIN_VERSION_FALLBACK = '1.4.0';
+  const PLUGIN_VERSION_FALLBACK = '1.4.1';
   let PLUGIN_VERSION = PLUGIN_VERSION_FALLBACK;
 
   /**
@@ -659,6 +659,19 @@
       btn?.addEventListener('click', () => onTabActivated(key));
     });
 
+    // Kit 的键盘方向键 / Home / End 会直接切 tab 而不触发 click，需同步 activeTabKey
+    const tabsNav = panel.dialog.querySelector('.nvui-tabs');
+    tabsNav?.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+      queueMicrotask(() => {
+        const activeBtn = tabsNav.querySelector('.nvui-tab.is-active');
+        const nextKey = activeBtn?.getAttribute('data-key');
+        if (nextKey && nextKey !== activeTabKey) {
+          onTabActivated(nextKey);
+        }
+      });
+    });
+
     // 手机底部导航：无 id，按 Kit 固定顺序（与 tabs 同序）绑定
     const bottomItems = panel.bottomNav?.querySelectorAll('.nvui-bottom-nav-item') || [];
     Array.prototype.forEach.call(bottomItems, (btn, index) => {
@@ -682,6 +695,10 @@
 
   // 刷新当前活动标签页（只刷新当前分区，避免无谓的并发请求）
   function refreshCurrentTab() {
+    const domKey = panel?.dialog?.querySelector('.nvui-tab.is-active')?.getAttribute('data-key');
+    if (domKey && TAB_KEYS.includes(domKey)) {
+      activeTabKey = domKey;
+    }
     if (activeTabKey === 'history') {
       loadHistoryList(true);
     } else if (activeTabKey === 'settings') {
@@ -967,12 +984,13 @@
         const fileName = res?.fileName || '';
         const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
         progressBar.setValue(100);
-        progressText.textContent = fileName ? `备份成功: ${fileName}` : '备份成功: 已完成';
-        toast(fileName ? `备份成功：${fileName}` : '备份成功', 'ok');
-        // 索引/轮转失败不阻断备份包上传，但也不能静默当成完全成功
+        // 索引/轮转失败不阻断备份包上传，但也不能静默当成完全成功；避免成功与告警连弹两条吐司
         if (warnings.length) {
           progressText.textContent = `备份成功（有告警）: ${warnings[0]}`;
           toast(`备份成功但有告警：${warnings[0]}`, 'warn');
+        } else {
+          progressText.textContent = fileName ? `备份成功: ${fileName}` : '备份成功: 已完成';
+          toast(fileName ? `备份成功：${fileName}` : '备份成功', 'ok');
         }
 
         // 备份结束后 4 秒折叠进度区并重置文案
@@ -1719,8 +1737,8 @@
                   <span>备份间隔 (小时)</span>
                 </label>
                 <label class="nvui-input-row">
-                  <input type="number" id="cfg-retention" class="nvui-input is-number" min="1" max="100" value="10">
-                  <span>远端备份保留份数 (超出自动清理)</span>
+                  <input type="number" id="cfg-retention" class="nvui-input is-number" min="0" max="100" value="10">
+                  <span>远端备份保留份数 (0 表示不限制)</span>
                 </label>
               </div>
             </div>
@@ -1836,6 +1854,11 @@
     saveBtn.addEventListener('click', async () => {
       try {
         saveBtn.disabled = true;
+        const rawRetention = pane.querySelector('#cfg-retention').value;
+        const parsedRetention = Number(rawRetention);
+        const retentionCount = (rawRetention !== '' && Number.isFinite(parsedRetention) && parsedRetention >= 0)
+          ? parsedRetention
+          : 10;
         const newCfg = {
           webdavUrl: pane.querySelector('#cfg-url').value.trim(),
           webdavUsername: pane.querySelector('#cfg-username').value.trim(),
@@ -1845,7 +1868,7 @@
           timeoutMs: Number(pane.querySelector('#cfg-timeout')?.value) || 15000,
           autoBackupEnabled: pane.querySelector('#cfg-auto-enabled').checked,
           autoBackupIntervalHours: Number(pane.querySelector('#cfg-auto-interval').value) || 24,
-          retentionCount: Number(pane.querySelector('#cfg-retention').value) || 10,
+          retentionCount,
           cdnBase: pane.querySelector('#cfg-cdn-base').value.trim() || DEFAULT_CDN,
         };
 
@@ -1884,10 +1907,12 @@
 
     const policySum = pane?.querySelector('#st-webdav-policy-sum');
     if (policySum) {
+      const retention = cfg.retentionCount ?? 10;
+      const retentionText = retention === 0 ? '不限制份数' : `保留 ${retention} 份`;
       if (cfg.autoBackupEnabled) {
-        policySum.textContent = `已开启 (每 ${cfg.autoBackupIntervalHours || 24}h / 保留 ${cfg.retentionCount || 10} 份)`;
+        policySum.textContent = `已开启 (每 ${cfg.autoBackupIntervalHours || 24}h / ${retentionText})`;
       } else {
-        policySum.textContent = `已关闭 (保留 ${cfg.retentionCount || 10} 份)`;
+        policySum.textContent = `已关闭 (${retentionText})`;
       }
     }
   }
@@ -1918,7 +1943,7 @@
       setVal('cfg-timeout', cfg.timeoutMs || 15000);
       setCheck('cfg-auto-enabled', cfg.autoBackupEnabled);
       setVal('cfg-auto-interval', cfg.autoBackupIntervalHours || 24);
-      setVal('cfg-retention', cfg.retentionCount || 10);
+      setVal('cfg-retention', cfg.retentionCount ?? 10);
       setVal('cfg-cdn-base', cfg.cdnBase || DEFAULT_CDN);
 
       updateSettingsSummaries(cfg);
